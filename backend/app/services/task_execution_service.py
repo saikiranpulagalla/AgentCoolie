@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import re
+import secrets
 from typing import Any
 
 from app.services.n8n_service import n8n_service
+from app.services.task_intent_service import gmail_task_payload_hash
 
 
 def _valid_email(value: str | None) -> str | None:
@@ -41,12 +43,20 @@ async def execute_gmail_task(user_id: str, task: dict[str, Any]) -> dict[str, An
         raise RuntimeError("This scheduled Gmail task is missing a valid recipient or email body.")
     if len(subject) > 180 or len(body) > 10000:
         raise RuntimeError("This scheduled Gmail task exceeds email size limits.")
+    approved_hash = str(metadata.get("gmail_approval_hash") or "")
+    current_hash = gmail_task_payload_hash(
+        {"to": gmail_to, "subject": subject, "body": body},
+        str(task.get("due_date") or ""),
+    )
+    if not approved_hash or not secrets.compare_digest(approved_hash, current_hash):
+        raise RuntimeError("This scheduled Gmail payload changed after approval and will not be sent.")
 
     result = await n8n_service.run_gmail_action(
         user_id,
         message,
         action="send",
         payload={"to": gmail_to, "subject": subject, "body": body},
+        operation_id=str(metadata.get("gmail_approval_operation_id") or task.get("id") or ""),
     )
 
     if not result.get("ok"):

@@ -11,11 +11,11 @@ import asyncio
 import html
 import logging
 import re
-import xml.etree.ElementTree as ET
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 import requests
+from defusedxml import ElementTree as ET
 
 from app.services.runtime_config_service import runtime_config_service
 
@@ -31,6 +31,16 @@ class DuckDuckGoSearchService:
     INSTANT_URL = "https://api.duckduckgo.com/"
     GOOGLE_NEWS_RSS_URL = "https://news.google.com/rss/search"
     BING_NEWS_RSS_URL = "https://www.bing.com/news/search"
+    MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+
+    @classmethod
+    def _bounded_text(cls, response: requests.Response) -> str:
+        content_length = response.headers.get("Content-Length")
+        if content_length and int(content_length) > cls.MAX_RESPONSE_BYTES:
+            raise ValueError("Search provider response is too large")
+        if len(response.content) > cls.MAX_RESPONSE_BYTES:
+            raise ValueError("Search provider response is too large")
+        return response.text
 
     def should_search(self, text: str) -> bool:
         query = text.lower().strip()
@@ -157,7 +167,7 @@ class DuckDuckGoSearchService:
             timeout=10,
         )
         response.raise_for_status()
-        return self._parse_results(response.text, limit)
+        return self._parse_results(self._bounded_text(response), limit)
 
     def _instant_request(self, query: str, limit: int) -> list[dict[str, str]]:
         response = requests.get(
@@ -167,6 +177,7 @@ class DuckDuckGoSearchService:
             timeout=10,
         )
         response.raise_for_status()
+        self._bounded_text(response)
         return self._parse_instant_answer(response.json(), limit)
 
     def _google_news_request(self, query: str, limit: int) -> list[dict[str, str]]:
@@ -177,7 +188,7 @@ class DuckDuckGoSearchService:
             timeout=10,
         )
         response.raise_for_status()
-        return self._parse_rss_results(response.text, limit)
+        return self._parse_rss_results(self._bounded_text(response), limit)
 
     def _bing_news_request(self, query: str, limit: int) -> list[dict[str, str]]:
         response = requests.get(
@@ -187,7 +198,7 @@ class DuckDuckGoSearchService:
             timeout=10,
         )
         response.raise_for_status()
-        return self._parse_rss_results(response.text, limit)
+        return self._parse_rss_results(self._bounded_text(response), limit)
 
     def _serpapi_request(self, query: str, limit: int, api_key: str | None) -> list[dict[str, str]]:
         if not api_key:
@@ -211,6 +222,7 @@ class DuckDuckGoSearchService:
             timeout=12,
         )
         response.raise_for_status()
+        self._bounded_text(response)
         payload = response.json()
 
         raw_results = (
@@ -272,8 +284,9 @@ class DuckDuckGoSearchService:
 
         try:
             return await asyncio.to_thread(_request)
-        except Exception as e:
-            logger.warning(f"Web search failed: {e}")
+        except Exception:
+            # Request exceptions can include the full SerpAPI URL and API key.
+            logger.warning("All configured web-search providers failed")
             return []
 
     def _dedupe_results(self, results: list[dict[str, str]], limit: int) -> list[dict[str, str]]:

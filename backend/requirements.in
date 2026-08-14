@@ -1,0 +1,19 @@
+# Runtime dependency roots. Compile with:
+#   pip-compile --generate-hashes --output-file requirements.txt requirements.in
+fastapi>=0.100
+uvicorn[standard]>=0.23
+pydantic>=2.0
+pydantic-settings>=2.0
+firebase-admin>=6.0
+supabase>=2.0
+langsmith>=0.1
+google-genai==2.16.0
+openai>=1.0
+google-auth-oauthlib>=1.2
+requests>=2.31
+defusedxml==0.7.1
+redis>=5.0
+python-dotenv>=1.0
+python-multipart>=0.0.9
+Pillow>=10.0
+pypdf>=4.0

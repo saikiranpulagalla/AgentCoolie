@@ -22,6 +22,8 @@ export default function Settings() {
   const [hasGmailCreds, setHasGmailCreds] = useState(false);
   const [callPhone, setCallPhone] = useState("");
   const [hasCallPhone, setHasCallPhone] = useState(false);
+  const [callVerificationRequired, setCallVerificationRequired] = useState(false);
+  const [callVerificationCode, setCallVerificationCode] = useState("");
   const [callBackendConfigured, setCallBackendConfigured] = useState(false);
   const [savingCallPhone, setSavingCallPhone] = useState(false);
   const [whatsappPhone, setWhatsappPhone] = useState("");
@@ -205,6 +207,7 @@ export default function Settings() {
         if (resp.ok) {
           setCallBackendConfigured(Boolean(body.configured));
           setHasCallPhone(Boolean(body.connected));
+          setCallVerificationRequired(Boolean(body.verification_required));
           setCallPhone(body.phone_number || "");
         }
       } catch (e) {
@@ -228,10 +231,11 @@ export default function Settings() {
       }
       setCallBackendConfigured(Boolean(body.configured));
       setHasCallPhone(Boolean(body.connected));
+      setCallVerificationRequired(Boolean(body.verification_required));
       setCallPhone(body.phone_number || "");
       toast({
-        title: body.connected ? 'Call reminders connected' : 'Call reminders disconnected',
-        description: body.connected ? 'Important tasks can now call this phone number.' : 'Phone call reminders are turned off for this account.',
+        title: body.connected ? 'Call reminders connected' : body.verification_required ? 'Verification code sent' : 'Call reminders disconnected',
+        description: body.message || (body.connected ? 'Important tasks can now call this phone number.' : 'Phone call reminders are turned off for this account.'),
       });
     } catch (err: any) {
       toast({ title: 'Save failed', description: err?.message || String(err), variant: 'destructive' });
@@ -341,6 +345,29 @@ export default function Settings() {
     }
   };
 
+  const handleVerifyCallPhone = async () => {
+    setSavingCallPhone(true);
+    try {
+      const headers = await getAuthHeaders();
+      const resp = await apiFetch('/api/integrations/call-reminder/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify({ code: callVerificationCode.trim() }),
+      });
+      const body = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(body?.detail || 'Could not verify phone number');
+      setHasCallPhone(true);
+      setCallVerificationRequired(false);
+      setCallVerificationCode('');
+      setCallPhone(body.phone_number || callPhone);
+      toast({ title: 'Call reminders connected', description: 'This phone number is verified and ready for important task calls.' });
+    } catch (err: any) {
+      toast({ title: 'Verification failed', description: err?.message || String(err), variant: 'destructive' });
+    } finally {
+      setSavingCallPhone(false);
+    }
+  };
+
   const handleSavePreferences = () => {
     try {
       if (user?.uid) {
@@ -428,7 +455,7 @@ export default function Settings() {
                         const current = auth.currentUser;
                         if (!current) throw new Error('Not authenticated');
 
-                        const ext = file.name.split('.').pop() || 'jpg';
+                        const ext = (file.name.split('.').pop() || 'jpg').toLowerCase();
                         const path = `users/${current.uid}/avatar.${ext}`;
                         const storageRef = (await import('firebase/storage')).ref(storage, path);
 
@@ -787,17 +814,32 @@ export default function Settings() {
                   placeholder="+919000000000"
                 />
                 <p className="text-xs text-muted-foreground">
-                  Use country code. Twilio trial accounts can call only verified recipient numbers.
-                </p>
-                <p className="text-xs text-amber-700 dark:text-amber-400">
-                  If you are using a Twilio trial account, verify this exact number in Twilio first. Otherwise call tasks will be saved but will show "Call number not verified" when due.
+                  Use country code. AgentCoolie sends an SMS code before enabling calls to this number.
                 </p>
               </div>
 
+              {callVerificationRequired && (
+                <div className="space-y-2">
+                  <Label htmlFor="call-verification-code">Verification code</Label>
+                  <Input
+                    id="call-verification-code"
+                    inputMode="numeric"
+                    value={callVerificationCode}
+                    onChange={(e) => setCallVerificationCode(e.target.value.replace(/\D/g, '').slice(0, 10))}
+                    placeholder="Enter SMS code"
+                  />
+                </div>
+              )}
+
               <div className="flex flex-wrap gap-2">
                 <Button onClick={() => handleSaveCallPhone()} disabled={savingCallPhone}>
-                  {savingCallPhone ? 'Saving...' : 'Save Call Number'}
+                  {savingCallPhone ? 'Working...' : hasCallPhone ? 'Change Number' : 'Send Verification Code'}
                 </Button>
+                {callVerificationRequired && (
+                  <Button onClick={handleVerifyCallPhone} disabled={savingCallPhone || !callVerificationCode}>
+                    Verify Number
+                  </Button>
+                )}
                 <Button
                   variant="ghost"
                   onClick={async () => {

@@ -26,6 +26,6 @@ set data =
   end
 where type = 'gmail';
 
-create index if not exists user_credentials_data_gin_idx
-  on public.user_credentials
-  using gin (data);
+-- Credential values are never a search surface. Indexing the entire JSON
+-- document duplicates secret material into index pages and increases exposure.
+drop index if exists public.user_credentials_data_gin_idx;

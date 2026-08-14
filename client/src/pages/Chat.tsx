@@ -7,10 +7,8 @@ import { useChat } from "@/contexts/ChatContext";
 import { Button } from "@/components/ui/button";
 import { Trash2, PlusCircle, Archive, Search, Brain, Radio, Bot } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { apiFetch, getApiBase } from "@/lib/api";
-import { safeExternalUrl } from "@/lib/safeExternalUrl";
-
-const WEBHOOK_URL = import.meta.env.VITE_CLIENT_WEBHOOK_URL || `${getApiBase()}/api/webhook/proxy`;
+import { apiFetch } from "@/lib/api";
+import { safeExternalUrl, safeYoutubeUrl } from "@/lib/safeExternalUrl";
 
 const debugLog = (...args: unknown[]) => {
   if (import.meta.env.DEV) {
@@ -19,7 +17,7 @@ const debugLog = (...args: unknown[]) => {
 };
 
 export default function Chat() {
-  const { user, getIdToken } = useAuth();
+  const { user } = useAuth();
   const {
     messages,
     addMessage,
@@ -173,14 +171,16 @@ export default function Chat() {
 
     const readResponseError = async (response: Response) => {
       try {
-        const body = await response.json();
-        return body?.detail || body?.message || body?.error || JSON.stringify(body);
-      } catch (e) {
+        const raw = await response.text();
+        if (!raw) return response.statusText || "Request failed";
         try {
-          return await response.text();
+          const body = JSON.parse(raw);
+          return body?.detail || body?.message || body?.error || raw;
         } catch {
-          return response.statusText || "Request failed";
+          return raw;
         }
+      } catch {
+        return response.statusText || "Request failed";
       }
     };
 
@@ -200,7 +200,8 @@ export default function Chat() {
       const t = messageText.trim().toLowerCase();
       const lastYoutubeForChat = lastYoutubeByConversationRef.current[targetConversationId];
       if (lastYoutubeForChat && /\b(play|open|watch)\s+(it|that)\b/.test(t)) {
-        const openTarget = openUrlInNewTab(lastYoutubeForChat.url);
+        const lastYoutubeUrl = safeYoutubeUrl(lastYoutubeForChat.url);
+        const openTarget = lastYoutubeUrl ? openUrlInNewTab(lastYoutubeUrl) : "unknown";
         const assistantContent = openTarget === "new-tab"
           ? `Opening ${lastYoutubeForChat.title || "the last YouTube result"} now.`
           : `I opened or attempted to open ${lastYoutubeForChat.title || "the last YouTube result"}. If it did not appear, open it here:\n\n${lastYoutubeForChat.url}`;
@@ -270,13 +271,18 @@ export default function Chat() {
           // If it's a video request with high confidence, handle it
           if (json?.status === 'success' && json.isVideoRequest && json.confidence > 0.7 && json.video?.url) {
             const { video } = json;
+            const canonicalVideoUrl = safeYoutubeUrl(video.url);
+            if (!canonicalVideoUrl) {
+              try { videoPreOpenedWindow?.close(); } catch (e) { /* ignore */ }
+              throw new Error("YouTube tool returned an invalid destination");
+            }
             lastYoutubeByConversationRef.current[targetConversationId] = {
-              url: video.url,
+              url: canonicalVideoUrl,
               title: video.title,
               channel: video.channel,
             };
 
-            const openTarget = openUrlInNewTab(video.url, videoPreOpenedWindow);
+            const openTarget = openUrlInNewTab(canonicalVideoUrl, videoPreOpenedWindow);
 
             // Craft assistant message: include fallback link only when both methods indicate failure
             addMessage({
@@ -290,7 +296,7 @@ export default function Chat() {
               id: (Date.now() + 1).toString(),
               content: openTarget === "new-tab"
                 ? `I found a video that matches your request.\n\nTitle: ${video.title}\nChannel: ${video.channel}\n\nI've opened it in a new tab for you.`
-                : `I found a video that matches your request.\n\nTitle: ${video.title}\nChannel: ${video.channel}\n\nI opened or attempted to open it in a new tab. If it did not appear, open it here:\n\n${video.url}`,
+                : `I found a video that matches your request.\n\nTitle: ${video.title}\nChannel: ${video.channel}\n\nI opened or attempted to open it in a new tab. If it did not appear, open it here:\n\n${canonicalVideoUrl}`,
               role: 'assistant' as const,
               timestamp: new Date(),
             };
@@ -360,9 +366,6 @@ export default function Chat() {
     try {
       // prepare request
       const hasAudio = Array.isArray(attachments) && attachments.some((a: any) => typeof a?.mime === 'string' && a.mime.startsWith('audio/'));
-      const token = await getIdToken();
-      const authHeaders: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
-
       const dataUrlToBlob = (dataUrl: string): Blob => {
         const [meta, base64] = dataUrl.split(',');
         const mimeMatch = /data:(.*?);base64/.exec(meta || '');
@@ -556,12 +559,11 @@ export default function Chat() {
         }
 
         debugLog("Sending multipart webhook POST", {
-          url: WEBHOOK_URL,
+          url: "/api/webhook/proxy",
           attachmentCount: Array.isArray(attachments) ? attachments.length : 0,
         });
-        response = await fetch(WEBHOOK_URL, {
+        response = await apiFetch("/api/webhook/proxy", {
           method: 'POST',
-          headers: authHeaders,
           body: form,
         });
         didSendWebhook = true;
@@ -575,13 +577,13 @@ export default function Chat() {
         };
 
         debugLog("Sending JSON webhook POST", {
-          url: WEBHOOK_URL,
+          url: "/api/webhook/proxy",
           hasAttachments: Array.isArray(attachments) && attachments.length > 0,
           attachmentCount: Array.isArray(attachments) ? attachments.length : 0,
         });
-        response = await fetch(WEBHOOK_URL, {
+        response = await apiFetch("/api/webhook/proxy", {
           method: "POST",
-          headers: { "Content-Type": "application/json", ...authHeaders },
+          headers: { "Content-Type": "application/json" },
           body: JSON.stringify(jsonPayload),
         });
         didSendWebhook = true;
@@ -600,17 +602,7 @@ export default function Chat() {
           rawText = null;
         } else {
           if (!response!.ok) {
-            let errorBody: string | undefined;
-            try {
-              const json = await response!.json();
-              errorBody = json?.detail || json?.message || json?.error || JSON.stringify(json);
-            } catch (e) {
-              try {
-                errorBody = await response!.text();
-              } catch (e) {
-                errorBody = undefined;
-              }
-            }
+            const errorBody = await readResponseError(response!);
             throw new Error(errorBody || `Request failed with status ${response!.status}`);
           }
 
@@ -763,7 +755,7 @@ export default function Chat() {
 
       // If the webhook indicates it handled the message (e.g., handled: 'youtube'), skip adding its response
       try {
-        const maybeHandled = (typeof data === 'object' && data && (data.handled || (Array.isArray(data) && data[0]?.handled))) || (typeof rawText === 'string' && rawText.includes('"handled"'));
+        const maybeHandled = typeof data === 'object' && data && (data.handled || (Array.isArray(data) && data[0]?.handled));
         if (maybeHandled) {
           // If the webhook already returned the youtube video object, we prefer the client-side handling (which already showed the video)
           debugLog('Webhook response indicated handled action, skipping assistant message to avoid duplicate');
@@ -916,6 +908,35 @@ export default function Chat() {
                 </Button>
               )}
             </div>
+          </div>
+          <div className="mt-4 flex items-center gap-2 xl:hidden">
+            <label htmlFor="mobile-chat-selector" className="sr-only">Current conversation</label>
+            <select
+              id="mobile-chat-selector"
+              value={currentConversationId || ""}
+              onChange={(event) => event.target.value && loadConversation(event.target.value)}
+              className="h-10 min-w-0 flex-1 rounded-md border bg-background px-3 text-sm"
+            >
+              {!conversations.length && <option value="">No conversations</option>}
+              {conversations.map((conversation) => (
+                <option key={conversation.id} value={conversation.id}>{conversation.title || "New chat"}</option>
+              ))}
+            </select>
+            <Button type="button" size="icon" variant="outline" title="New chat" aria-label="New chat" onClick={() => newConversation()}>
+              <PlusCircle className="h-4 w-4" />
+            </Button>
+            {currentConversationId && (
+              <Button
+                type="button"
+                size="icon"
+                variant="outline"
+                title="Delete current chat"
+                aria-label="Delete current chat"
+                onClick={() => handleDeleteConversation(currentConversationId)}
+              >
+                <Trash2 className="h-4 w-4" />
+              </Button>
+            )}
           </div>
         </div>
 

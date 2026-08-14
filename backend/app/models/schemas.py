@@ -2,7 +2,7 @@
 Pydantic schemas for request/response validation.
 """
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from typing import Optional, List
 from datetime import datetime
 from enum import Enum
@@ -32,8 +32,7 @@ class User(UserBase):
     created_at: datetime
     updated_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 # ============ Chat Models ============
@@ -54,8 +53,7 @@ class ChatMessageResponse(BaseModel):
     model: Optional[str] = None
     attachments: Optional[List[dict]] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 # ============ Task Models ============
@@ -102,8 +100,7 @@ class Task(TaskCreate):
     created_at: datetime
     user_id: str
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 # ============ Personalization Models ============
@@ -150,10 +147,9 @@ class UserPreferences(BaseModel):
     theme: Theme = Theme.SYSTEM
     notifications_enabled: bool = True
     language: str = "en"
-    personalization: PersonalizationSettings = PersonalizationSettings()
+    personalization: PersonalizationSettings = Field(default_factory=PersonalizationSettings)
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 # ============ WhatsApp Models ============

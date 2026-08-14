@@ -87,7 +87,7 @@ class SupabaseService:
             if isinstance(response.data, dict):
                 return response.data
             return response.data[0] if response.data else None
-        except Exception as e:
+        except Exception:
             logger.warning(f"User not found: {firebase_id}")
             return None
 
@@ -200,6 +200,23 @@ class SupabaseService:
             return len(response.data or [])
         except Exception as e:
             logger.error(f"Failed to delete chat messages for user {user_id}, conversation {conversation_id}: {e}")
+            raise
+
+    async def delete_messages_before(self, user_id: str, before_iso: str) -> int:
+        """Physically delete chat rows older than the user's retention window."""
+        try:
+            def _delete():
+                return (
+                    self.client.table("chat_messages")
+                    .delete()
+                    .eq("user_id", user_id)
+                    .lt("created_at", before_iso)
+                    .execute()
+                )
+            response = await asyncio.to_thread(_delete)
+            return len(response.data or [])
+        except Exception as e:
+            logger.error(f"Failed to enforce chat retention for user {user_id}: {e}")
             raise
 
     # ============ Long-Term Memory Operations ============
@@ -317,6 +334,64 @@ class SupabaseService:
             return response.data[0]
         except Exception as e:
             logger.error(f"Failed to create task: {e}")
+            raise
+
+    async def update_long_term_memory_metadata(
+        self,
+        memory_id: str,
+        user_id: str,
+        metadata: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        try:
+            def _update():
+                return (
+                    self.client.table("long_term_memories")
+                    .update({"metadata": metadata})
+                    .eq("id", memory_id)
+                    .eq("user_id", user_id)
+                    .execute()
+                )
+            response = await asyncio.to_thread(_update)
+            return response.data[0] if response.data else {}
+        except Exception as e:
+            logger.error(f"Failed to update long-term memory lineage: {e}")
+            raise
+
+    async def purge_long_term_memory_conversation(self, user_id: str, conversation_id: str) -> dict[str, int]:
+        """Remove one conversation's lineage and delete facts derived only from it."""
+        try:
+            def _get():
+                return (
+                    self.client.table("long_term_memories")
+                    .select("id,source,metadata")
+                    .eq("user_id", user_id)
+                    .contains("metadata", {"conversation_ids": [conversation_id]})
+                    .execute()
+                )
+            rows = (await asyncio.to_thread(_get)).data or []
+            deleted = 0
+            updated = 0
+            for row in rows:
+                metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+                lineage = [item for item in metadata.get("conversation_ids", []) if item != conversation_id]
+                if row.get("source") == "chat" and not lineage:
+                    def _delete(memory_id: str = str(row.get("id") or "")):
+                        return (
+                            self.client.table("long_term_memories")
+                            .delete()
+                            .eq("id", memory_id)
+                            .eq("user_id", user_id)
+                            .execute()
+                        )
+                    await asyncio.to_thread(_delete)
+                    deleted += 1
+                else:
+                    metadata["conversation_ids"] = lineage
+                    await self.update_long_term_memory_metadata(str(row.get("id") or ""), user_id, metadata)
+                    updated += 1
+            return {"deleted": deleted, "updated": updated}
+        except Exception as e:
+            logger.error(f"Failed to purge long-term memory lineage for user {user_id}: {e}")
             raise
 
     async def create_tasks(self, tasks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -507,10 +582,22 @@ class SupabaseService:
     async def update_task(self, task_id: str, user_id: str, **kwargs) -> Dict[str, Any]:
         """Update a task."""
         try:
+            updates = dict(kwargs)
+            if "status" in updates:
+                status = str(updates["status"] or "").strip()
+                if status not in {"pending", "calling", "sent", "missed_offline", "failed", "cancelled"}:
+                    raise ValueError("Unsupported task status")
+                updates["status"] = status
+                updates["completed"] = status == "sent"
+            elif "completed" in updates:
+                completed = bool(updates["completed"])
+                updates["completed"] = completed
+                updates["status"] = "sent" if completed else "pending"
+
             def _update():
                 return (
                     self.client.table("tasks")
-                    .update(kwargs)
+                    .update(updates)
                     .eq("id", task_id)
                     .eq("user_id", user_id)
                     .execute()
@@ -705,6 +792,88 @@ class SupabaseService:
             logger.error(f"Failed to delete {cred_type} credentials for user {user_id}: {e}")
             raise
 
+    # ============ External Side-Effect Operations ============
+    async def get_external_operation(
+        self, user_id: str, tool: str, operation_id: str
+    ) -> Optional[Dict[str, Any]]:
+        """Fetch one provider-operation ledger row scoped to its owner."""
+        def _get():
+            return (
+                self.client.table("external_operations")
+                .select("*")
+                .eq("user_id", user_id)
+                .eq("tool", tool)
+                .eq("operation_id", operation_id)
+                .limit(1)
+                .execute()
+            )
+
+        response = await asyncio.to_thread(_get)
+        return response.data[0] if response.data else None
+
+    async def reserve_external_operation(
+        self,
+        user_id: str,
+        tool: str,
+        operation_id: str,
+        payload_hash: str,
+    ) -> tuple[Dict[str, Any], bool]:
+        """Insert an operation once; return the existing row after a race."""
+        payload = {
+            "user_id": user_id,
+            "tool": tool,
+            "operation_id": operation_id,
+            "payload_hash": payload_hash,
+            "status": "pending",
+        }
+
+        try:
+            def _insert():
+                return self.client.table("external_operations").insert(payload).execute()
+
+            response = await asyncio.to_thread(_insert)
+            return response.data[0], True
+        except Exception as error:
+            existing = await self.get_external_operation(user_id, tool, operation_id)
+            if not existing:
+                raise error
+            if existing.get("payload_hash") != payload_hash:
+                raise ValueError("Idempotency key was already used for a different request")
+            return existing, False
+
+    async def complete_external_operation(
+        self,
+        user_id: str,
+        tool: str,
+        operation_id: str,
+        *,
+        status: str,
+        result: Dict[str, Any],
+        provider_id: str | None = None,
+    ) -> Dict[str, Any]:
+        """Persist a terminal or ambiguous provider outcome."""
+        if status not in {"succeeded", "failed", "unknown"}:
+            raise ValueError("Invalid external operation status")
+
+        def _update():
+            return (
+                self.client.table("external_operations")
+                .update({"status": status, "result": result, "provider_id": provider_id})
+                .eq("user_id", user_id)
+                .eq("tool", tool)
+                .eq("operation_id", operation_id)
+                .eq("status", "pending")
+                .execute()
+            )
+
+        response = await asyncio.to_thread(_update)
+        if response.data:
+            return response.data[0]
+        existing = await self.get_external_operation(user_id, tool, operation_id)
+        if not existing:
+            raise RuntimeError("External operation disappeared before completion")
+        return existing
+
     # ============ Notifications Operations ============
     async def create_notification(self, user_id: str, title: str, message: str, notification_type: str = "info") -> Dict[str, Any]:
         """Create a notification."""
@@ -735,6 +904,17 @@ class SupabaseService:
             return response.data
         except Exception as e:
             logger.error(f"Failed to get notifications for user {user_id}: {e}")
+            raise
+
+    async def delete_notifications(self, user_id: str) -> int:
+        """Delete every notification owned by one user."""
+        try:
+            def _delete():
+                return self.client.table("notifications").delete().eq("user_id", user_id).execute()
+            response = await asyncio.to_thread(_delete)
+            return len(response.data or [])
+        except Exception as e:
+            logger.error(f"Failed to delete notifications for user {user_id}: {e}")
             raise
 
     # ============ Plan and Usage Operations ============

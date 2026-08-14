@@ -18,6 +18,33 @@ export function safeExternalUrl(value: unknown, allowMailto = false): string | n
   return null;
 }
 
+/** Accept only canonical YouTube destinations from tool output. */
+export function safeYoutubeUrl(value: unknown): string | null {
+  const safe = safeExternalUrl(value);
+  if (!safe) return null;
+  const parsed = new URL(safe);
+  const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+  if (host === "youtu.be") {
+    const videoId = parsed.pathname.split("/").filter(Boolean)[0] || "";
+    return /^[A-Za-z0-9_-]{6,20}$/.test(videoId)
+      ? `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`
+      : null;
+  }
+  if (host !== "youtube.com" && host !== "m.youtube.com") return null;
+  if (parsed.pathname === "/results") {
+    const query = parsed.searchParams.get("search_query") || "";
+    return query ? `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}` : null;
+  }
+  const videoId = parsed.pathname === "/watch"
+    ? parsed.searchParams.get("v") || ""
+    : /^\/(?:shorts|embed)\//.test(parsed.pathname)
+      ? parsed.pathname.split("/").filter(Boolean)[1] || ""
+      : "";
+  return /^[A-Za-z0-9_-]{6,20}$/.test(videoId)
+    ? `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`
+    : null;
+}
+
 export function safeAttachmentUrl(value: unknown, mime?: unknown): string | null {
   if (typeof value !== "string") return null;
   if (value.startsWith("blob:")) return value;

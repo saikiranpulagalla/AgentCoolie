@@ -9,6 +9,8 @@ import useMicrophone from "@/hooks/use-microphone";
 import type { ChatMessage } from "@shared/schema";
 
 type Attachment = { name: string; mime: string; url: string };
+const MAX_ATTACHMENT_COUNT = 4;
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 
 interface ChatInputProps {
   onSend: (message: string) => void;
@@ -35,7 +37,7 @@ export function ChatInput({ onSend, disabled }: ChatInputProps) {
         recordingTranscriptRef.current = "";
         return;
       }
-      setAttachments((s) => [...s, att]);
+      setAttachments((current) => current.length >= MAX_ATTACHMENT_COUNT ? current : [...current, att]);
     },
   });
   const { toast } = useToast();
@@ -65,6 +67,12 @@ export function ChatInput({ onSend, disabled }: ChatInputProps) {
       };
       r.onend = () => setListening(false);
       recognitionRef.current = r;
+      return () => {
+        try { r.abort(); } catch {}
+        r.onresult = null;
+        r.onend = null;
+        if (recognitionRef.current === r) recognitionRef.current = null;
+      };
     } catch (e) {
       console.warn('SpeechRecognition init failed', e);
     }
@@ -138,9 +146,23 @@ export function ChatInput({ onSend, disabled }: ChatInputProps) {
 
   const onFilesPicked = async (files?: FileList | null) => {
     if (!files || files.length === 0) return;
-    const allowed = Array.from(files).filter((f) => {
+    const remainingSlots = Math.max(0, MAX_ATTACHMENT_COUNT - attachments.length);
+    if (!remainingSlots) {
+      toast({ title: 'Attachment limit reached', description: `You can attach up to ${MAX_ATTACHMENT_COUNT} files.`, variant: 'destructive' });
+      return;
+    }
+    const candidates = Array.from(files);
+    const oversized = candidates.find((file) => file.size > MAX_ATTACHMENT_BYTES);
+    if (oversized) {
+      toast({ title: 'File too large', description: `${oversized.name} exceeds the 10 MB upload limit.`, variant: 'destructive' });
+      return;
+    }
+    const allowed = candidates.filter((f) => {
       return f.type.startsWith('image/') || f.type === 'application/pdf';
-    });
+    }).slice(0, remainingSlots);
+    if (allowed.length !== candidates.length) {
+      toast({ title: 'Some files were skipped', description: 'Use PNG, JPEG, WebP, GIF, or PDF files within the attachment limit.' });
+    }
     const readPromises = allowed.map((f) => {
       return new Promise<Attachment>((resolve, reject) => {
         const reader = new FileReader();

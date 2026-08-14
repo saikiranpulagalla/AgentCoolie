@@ -41,6 +41,12 @@ create index if not exists user_credentials_user_type_idx
 create unique index if not exists user_credentials_user_type_unique_idx
   on public.user_credentials (user_id, type);
 
+-- A verified phone can belong to only one AgentCoolie account. Pending OTP
+-- attempts are intentionally excluded so ownership is decided at verification.
+create unique index if not exists user_credentials_verified_call_phone_unique_idx
+  on public.user_credentials ((data->>'phone_number'))
+  where type = 'call_reminder' and data->>'verified' = 'true';
+
 create or replace function public.set_updated_at()
 returns trigger
 language plpgsql

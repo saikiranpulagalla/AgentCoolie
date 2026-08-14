@@ -58,8 +58,9 @@ class RedisMemoryService:
 
     def _scope(self, conversation_id: str | None = None) -> str:
         raw = str(conversation_id or "default").strip() or "default"
-        safe = re.sub(r"[^a-zA-Z0-9._:-]", "_", raw)[:120]
-        return safe or "default"
+        if len(raw) <= 120 and re.fullmatch(r"[a-zA-Z0-9._:-]+", raw):
+            return raw
+        return f"sha256-{hashlib.sha256(raw.encode('utf-8', errors='ignore')).hexdigest()}"
 
     def _key(self, user_id: str, conversation_id: str | None = None) -> str:
         return f"coolie:short-memory:{user_id}:{self._scope(conversation_id)}"

@@ -2,7 +2,7 @@
 WhatsApp integration routes.
 """
 
-from fastapi import APIRouter, Depends, HTTPException, status, Header, Request
+from fastapi import APIRouter, Depends, HTTPException, Header, Request
 from fastapi.responses import Response
 from app.models import WhatsappWebhookRequest
 from app.services import chat_workflow_service, supabase_service, firebase_service, plan_service
@@ -16,6 +16,7 @@ import base64
 import hashlib
 import hmac
 import html
+import json
 import logging
 import re
 from datetime import datetime, timezone
@@ -275,7 +276,7 @@ async def handle_webhook(
                     logger.warning(f"WhatsApp usage limit reached for {user_id}: {e.detail}")
                     continue
 
-                result = await chat_workflow_service.process(
+                await chat_workflow_service.process(
                     user_id=user_id,
                     message=message_text,
                     save_messages=False,
@@ -317,6 +318,7 @@ async def handle_webhook(
 async def send_whatsapp_message(
     request: dict,
     user_id: str = Depends(get_current_user),
+    idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
 ) -> dict:
     """
     Send WhatsApp message to a phone number.
@@ -330,10 +332,12 @@ async def send_whatsapp_message(
     """
     try:
         to_number = request.get("to")
-        message = request.get("message")
+        message = str(request.get("message") or "").strip()
 
         if not to_number or not message:
             raise HTTPException(status_code=400, detail="Missing 'to' or 'message'")
+        if not idempotency_key or not re.fullmatch(r"[A-Za-z0-9._:-]{8,128}", idempotency_key):
+            raise HTTPException(status_code=400, detail="A valid Idempotency-Key header is required")
 
         sender_credentials = await supabase_service.get_credentials(user_id, "whatsapp")
         sender_data = sender_credentials.get("data") if isinstance(sender_credentials, dict) else {}
@@ -353,11 +357,46 @@ async def send_whatsapp_message(
         if not normalized_to:
             raise HTTPException(status_code=400, detail="Invalid WhatsApp phone number")
 
-        await plan_service.check_and_consume(
+        outbound_message = message[:1500]
+        payload_hash = hashlib.sha256(
+            json.dumps(
+                {"to": normalized_to, "message": outbound_message},
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+        operation, created = await supabase_service.reserve_external_operation(
             user_id,
-            "whatsapp_messages",
-            metadata={"source": "whatsapp_send", "to": normalized_to},
+            "whatsapp",
+            idempotency_key,
+            payload_hash,
         )
+        if not created:
+            operation_status = operation.get("status")
+            if operation_status == "succeeded":
+                return dict(operation.get("result") or {})
+            if operation_status == "failed":
+                raise HTTPException(status_code=409, detail="This WhatsApp operation already failed")
+            raise HTTPException(
+                status_code=409,
+                detail="This WhatsApp operation is already in progress or has an unknown delivery outcome",
+            )
+
+        try:
+            await plan_service.check_and_consume(
+                user_id,
+                "whatsapp_messages",
+                metadata={"source": "whatsapp_send", "to": normalized_to},
+            )
+        except Exception:
+            await supabase_service.complete_external_operation(
+                user_id,
+                "whatsapp",
+                idempotency_key,
+                status="failed",
+                result={"status": "failed", "message": "Usage admission failed"},
+            )
+            raise
 
         def _send() -> requests.Response:
             return requests.post(
@@ -365,32 +404,66 @@ async def send_whatsapp_message(
                 data={
                     "To": f"whatsapp:{normalized_to}",
                     "From": whatsapp_from,
-                    "Body": str(message)[:1500],
+                    "Body": outbound_message,
                 },
                 auth=(account_sid, auth_token),
                 timeout=30,
             )
 
-        response = await asyncio.to_thread(_send)
+        try:
+            response = await asyncio.to_thread(_send)
+        except Exception:
+            await supabase_service.complete_external_operation(
+                user_id,
+                "whatsapp",
+                idempotency_key,
+                status="unknown",
+                result={"status": "unknown", "message": "Provider delivery outcome is unknown"},
+            )
+            raise HTTPException(
+                status_code=502,
+                detail="WhatsApp delivery outcome is unknown. Do not retry with a different key.",
+            )
         if response.status_code >= 400:
-            raise RuntimeError(f"Twilio WhatsApp send failed ({response.status_code}): {response.text[:300]}")
+            await supabase_service.complete_external_operation(
+                user_id,
+                "whatsapp",
+                idempotency_key,
+                status="failed",
+                result={"status": "failed", "provider_status": response.status_code},
+            )
+            raise HTTPException(status_code=502, detail="Twilio rejected the WhatsApp message")
         twilio_payload = response.json()
         logger.info(f"Sent WhatsApp message to {normalized_to}: {twilio_payload.get('sid')}")
 
-        # Save sent message
-        if user_id:
-            await supabase_service.create_message(
-                user_id=user_id,
-                content=message,
-                role="assistant",
-            )
-
-        return {
+        result = {
             "status": "success",
             "message": "Message sent",
             "to": normalized_to,
             "sid": twilio_payload.get("sid"),
+            "operation_id": idempotency_key,
         }
+        await supabase_service.complete_external_operation(
+            user_id,
+            "whatsapp",
+            idempotency_key,
+            status="succeeded",
+            result=result,
+            provider_id=twilio_payload.get("sid"),
+        )
+
+        # Delivery is already durable at this point; transcript persistence must
+        # never turn a provider success into a retryable API failure.
+        try:
+            await supabase_service.create_message(
+                user_id=user_id,
+                content=outbound_message,
+                role="assistant",
+            )
+        except Exception:
+            logger.warning("WhatsApp sent but transcript persistence failed for %s", user_id)
+
+        return result
 
     except HTTPException:
         raise

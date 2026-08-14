@@ -7,7 +7,6 @@ import base64
 import io
 import logging
 import re
-import threading
 import time
 from typing import Any, Optional, List
 from app.core.config import settings
@@ -17,7 +16,6 @@ from app.services.tracing_service import traceable
 logger = logging.getLogger(__name__)
 
 AI_KEY_COOLDOWN_SECONDS = 120
-GOOGLE_GENAI_LOCK = threading.RLock()
 ALLOWED_AUDIO_MIME_TYPES = {"audio/webm", "audio/mpeg", "audio/ogg", "audio/wav"}
 
 
@@ -136,9 +134,7 @@ class EmbeddingService:
 
         if self.provider == "google":
             try:
-                import google.generativeai as genai
-                with GOOGLE_GENAI_LOCK:
-                    genai.configure(api_key=settings.GOOGLE_AI_API_KEY)
+                from google import genai  # noqa: F401
                 logger.info("Google embedding provider initialized")
             except ImportError:
                 logger.warning("Google AI not installed - embeddings will not work")
@@ -167,15 +163,24 @@ class EmbeddingService:
         """
         try:
             if self.provider == "google":
-                import google.generativeai as genai
+                from google import genai
+                from google.genai import types
 
-                def _embed_google() -> Any:
-                    with GOOGLE_GENAI_LOCK:
-                        genai.configure(api_key=settings.GOOGLE_AI_API_KEY)
-                        return genai.embed_content(model="models/embedding-001", content=text)
-
-                response = await _run_blocking(_embed_google)
-                return response["embedding"]
+                if not settings.GOOGLE_AI_API_KEY:
+                    raise RuntimeError("Google AI API key is not configured")
+                client = genai.Client(
+                    api_key=settings.GOOGLE_AI_API_KEY,
+                    http_options=types.HttpOptions(api_version="v1", timeout=_request_timeout_seconds() * 1000),
+                )
+                try:
+                    response = await asyncio.wait_for(
+                        client.aio.models.embed_content(model="gemini-embedding-001", contents=text),
+                        timeout=_request_timeout_seconds(),
+                    )
+                    return list(response.embeddings[0].values)
+                finally:
+                    await client.aio.aclose()
+                    client.close()
 
             elif self.provider == "openai":
                 if self.client is None:
@@ -205,17 +210,24 @@ class EmbeddingService:
         """
         try:
             if self.provider == "google":
-                import google.generativeai as genai
+                from google import genai
+                from google.genai import types
 
-                def _embed_google_batch() -> List[List[float]]:
-                    with GOOGLE_GENAI_LOCK:
-                        genai.configure(api_key=settings.GOOGLE_AI_API_KEY)
-                        return [
-                            genai.embed_content(model="models/embedding-001", content=text)["embedding"]
-                            for text in texts
-                        ]
-
-                return await _run_blocking(_embed_google_batch)
+                if not settings.GOOGLE_AI_API_KEY:
+                    raise RuntimeError("Google AI API key is not configured")
+                client = genai.Client(
+                    api_key=settings.GOOGLE_AI_API_KEY,
+                    http_options=types.HttpOptions(api_version="v1", timeout=_request_timeout_seconds() * 1000),
+                )
+                try:
+                    response = await asyncio.wait_for(
+                        client.aio.models.embed_content(model="gemini-embedding-001", contents=texts),
+                        timeout=_request_timeout_seconds(),
+                    )
+                    return [list(item.values) for item in response.embeddings]
+                finally:
+                    await client.aio.aclose()
+                    client.close()
 
             elif self.provider == "openai":
                 if self.client is None:
@@ -245,13 +257,14 @@ class GeminiService:
         self.vision_model_name = settings.GEMINI_VISION_MODEL
         self._google_key_cooldowns: dict[str, float] = {}
         self._groq_key_cooldowns: dict[str, float] = {}
+        concurrency = max(1, min(int(settings.AI_PROVIDER_MAX_CONCURRENCY or 4), 32))
+        self._google_semaphore = asyncio.Semaphore(concurrency)
+        self._groq_semaphore = asyncio.Semaphore(concurrency)
         
         try:
-            import google.generativeai as genai
-            with GOOGLE_GENAI_LOCK:
-                genai.configure(api_key=settings.GOOGLE_AI_API_KEY)
-                self.client = genai.GenerativeModel(self.model_name)
-                self.vision_model = genai.GenerativeModel(self.vision_model_name)
+            from google import genai  # noqa: F401
+            self.client = True
+            self.vision_model = True
             logger.info(f"Gemini service initialized with model: {self.model_name}")
         except ImportError:
             logger.warning("Google Generative AI not installed - Gemini will not work")
@@ -272,25 +285,28 @@ class GeminiService:
             fallback_keys=("GOOGLE_AI_API_KEY", "GOOGLE_AI_API_FALLBACK_KEY"),
         )
 
-    def _generate_with_google(self, model_name: str, content: Any, api_keys: list[str]) -> str:
+    async def _generate_with_google_async(self, model_name: str, content: Any, api_keys: list[str]) -> str:
         """Try configured Google API keys in order."""
         if not api_keys:
             raise RuntimeError("No Google AI API keys configured")
 
         last_error: Exception | None = None
-        import google.generativeai as genai
+        from google import genai
+        from google.genai import types
 
-        # google-generativeai keeps credentials in module-global state. Keep
-        # configure + request together so concurrent key rotation cannot leak
-        # requests across user-selected fallback keys.
-        with GOOGLE_GENAI_LOCK:
+        async with self._google_semaphore:
             keys_to_try = _available_keys(api_keys, self._google_key_cooldowns)
             for api_key in keys_to_try:
+                client = genai.Client(
+                    api_key=api_key,
+                    http_options=types.HttpOptions(api_version="v1", timeout=_request_timeout_seconds() * 1000),
+                )
                 try:
-                    genai.configure(api_key=api_key)
-                    model = genai.GenerativeModel(model_name)
-                    response = model.generate_content(content)
-                    return response.text
+                    response = await asyncio.wait_for(
+                        client.aio.models.generate_content(model=model_name, contents=content),
+                        timeout=_request_timeout_seconds(),
+                    )
+                    return response.text or ""
                 except Exception as e:
                     last_error = e
                     category = _ai_error_category(e)
@@ -300,11 +316,11 @@ class GeminiService:
                     logger.warning("Google AI key #%s failed (%s): %s", key_index, category, _error_summary(e))
                     if category == "fatal":
                         raise
+                finally:
+                    await client.aio.aclose()
+                    client.close()
 
         raise last_error or RuntimeError("Google AI generation failed")
-
-    async def _generate_with_google_async(self, model_name: str, content: Any, api_keys: list[str]) -> str:
-        return await _run_blocking(self._generate_with_google, model_name, content, api_keys)
 
     async def _generate_with_groq(self, prompt: str) -> str:
         """Fallback text generation through Groq's OpenAI-compatible API."""
@@ -318,19 +334,20 @@ class GeminiService:
 
         last_error: Exception | None = None
         try:
-            from openai import OpenAI
+            from openai import AsyncOpenAI
         except ImportError as e:
             raise RuntimeError("OpenAI SDK is required for Groq fallback") from e
 
-        keys_to_try = _available_keys(groq_api_keys, self._groq_key_cooldowns)
-        for groq_api_key in keys_to_try:
-            try:
-                def _call_groq() -> Any:
-                    client = OpenAI(
+        async with self._groq_semaphore:
+            keys_to_try = _available_keys(groq_api_keys, self._groq_key_cooldowns)
+            for groq_api_key in keys_to_try:
+                client = AsyncOpenAI(
                         api_key=groq_api_key,
                         base_url="https://api.groq.com/openai/v1",
+                        timeout=float(_request_timeout_seconds()),
                     )
-                    return client.chat.completions.create(
+                try:
+                    response = await asyncio.wait_for(client.chat.completions.create(
                         model=groq_model or settings.GROQ_MODEL,
                         messages=[
                             {
@@ -344,19 +361,19 @@ class GeminiService:
                             {"role": "user", "content": prompt},
                         ],
                         temperature=0.7,
-                    )
-
-                response = await _run_blocking(_call_groq)
-                return response.choices[0].message.content or ""
-            except Exception as e:
-                last_error = e
-                category = _ai_error_category(e)
-                if category in {"key", "retryable"}:
-                    self._groq_key_cooldowns[groq_api_key] = time.monotonic() + AI_KEY_COOLDOWN_SECONDS
-                key_index = groq_api_keys.index(groq_api_key) + 1 if groq_api_key in groq_api_keys else "?"
-                logger.warning("Groq key #%s failed (%s): %s", key_index, category, _error_summary(e))
-                if category == "fatal":
-                    raise
+                    ), timeout=_request_timeout_seconds())
+                    return response.choices[0].message.content or ""
+                except Exception as e:
+                    last_error = e
+                    category = _ai_error_category(e)
+                    if category in {"key", "retryable"}:
+                        self._groq_key_cooldowns[groq_api_key] = time.monotonic() + AI_KEY_COOLDOWN_SECONDS
+                    key_index = groq_api_keys.index(groq_api_key) + 1 if groq_api_key in groq_api_keys else "?"
+                    logger.warning("Groq key #%s failed (%s): %s", key_index, category, _error_summary(e))
+                    if category == "fatal":
+                        raise
+                finally:
+                    await client.close()
 
         raise last_error or RuntimeError("Groq fallback failed")
 
@@ -409,22 +426,25 @@ class GeminiService:
                 from PIL import Image
             except ImportError as e:
                 raise RuntimeError("Image analysis requires Pillow. Install backend requirements and restart the server.") from e
-            def _prepare_image() -> Any:
+            def _prepare_image() -> tuple[bytes, str]:
                 image_data = _decode_base64_attachment(image_base64, "Image")
                 with Image.open(io.BytesIO(image_data)) as probe:
+                    if probe.width * probe.height > max(1, int(settings.MAX_IMAGE_PIXELS or 1)):
+                        raise ValueError("Image resolution exceeds the configured safety limit")
+                    image_format = str(probe.format or "").upper()
                     probe.verify()
-                image = Image.open(io.BytesIO(image_data))
-                image.load()
-                if image.width * image.height > max(1, int(settings.MAX_IMAGE_PIXELS or 1)):
-                    raise ValueError("Image resolution exceeds the configured safety limit")
-                return image
+                mime_type = {"JPEG": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp", "GIF": "image/gif"}.get(image_format)
+                if not mime_type:
+                    raise ValueError("Unsupported image attachment type")
+                return image_data, mime_type
 
-            image = await _run_blocking(_prepare_image)
+            image_data, mime_type = await _run_blocking(_prepare_image)
+            from google.genai import types
 
             full_prompt = prompt or "What's in this image?"
             return await self._generate_with_google_async(
                 self.vision_model_name,
-                [full_prompt, image],
+                [full_prompt, types.Part.from_bytes(data=image_data, mime_type=mime_type)],
                 await self._google_api_keys(vision=True),
             )
         except Exception as e:
@@ -454,6 +474,7 @@ class GeminiService:
             if normalized_mime not in ALLOWED_AUDIO_MIME_TYPES:
                 raise ValueError("Unsupported audio attachment type")
             audio_data = await _run_blocking(_decode_base64_attachment, audio_base64, "Audio")
+            from google.genai import types
             full_prompt = prompt or (
                 "Transcribe this audio message, then answer it as AgentCoolie. "
                 "If the user gives a command or asks a question, respond directly."
@@ -462,10 +483,7 @@ class GeminiService:
                 self.model_name,
                 [
                     full_prompt,
-                    {
-                        "mime_type": normalized_mime,
-                        "data": audio_data,
-                    },
+                    types.Part.from_bytes(data=audio_data, mime_type=normalized_mime),
                 ],
                 await self._google_api_keys(vision=True),
             )
@@ -487,52 +505,6 @@ class GeminiService:
                 "Return only the spoken words, without commentary."
             ),
         )
-
-
-def extract_pdf_text_with_metadata(
-    pdf_base64: str,
-    max_chars: int = 50000,
-    max_pages: int = 25,
-) -> dict:
-    """Extract readable text and limits metadata from a base64 PDF attachment."""
-    try:
-        import io
-        from pypdf import PdfReader
-
-        pdf_bytes = _decode_base64_attachment(pdf_base64, "PDF")
-        if not pdf_bytes.startswith(b"%PDF-"):
-            raise ValueError("Attachment is not a valid PDF")
-        reader = PdfReader(io.BytesIO(pdf_bytes))
-        if reader.is_encrypted:
-            raise ValueError("Password-protected PDFs are not supported")
-        parts: list[str] = []
-        page_count = len(reader.pages)
-        pages_read = min(page_count, max_pages)
-        for page in reader.pages[:pages_read]:
-            text = page.extract_text() or ""
-            if text.strip():
-                parts.append(text.strip())
-            if sum(len(part) for part in parts) >= max_chars:
-                break
-        text = "\n\n".join(parts)[:max_chars].strip()
-        return {
-            "text": text,
-            "page_count": page_count,
-            "pages_read": pages_read,
-            "max_pages": max_pages,
-            "max_chars": max_chars,
-            "truncated": page_count > pages_read or len("\n\n".join(parts)) > max_chars,
-        }
-    except ImportError as e:
-        raise RuntimeError("PDF analysis requires pypdf. Install backend requirements and restart the server.") from e
-    except Exception as e:
-        logger.error(f"Failed to extract PDF text: {e}")
-        raise
-
-
-def extract_pdf_text(pdf_base64: str, max_chars: int = 50000, max_pages: int = 25) -> str:
-    """Extract readable text from a base64 PDF attachment."""
-    return str(extract_pdf_text_with_metadata(pdf_base64, max_chars=max_chars, max_pages=max_pages).get("text") or "")
 
 
 # Service instances - initialize with error handling

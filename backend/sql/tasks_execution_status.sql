@@ -34,10 +34,37 @@ alter table public.tasks
   add column if not exists created_at timestamptz not null default now(),
   add column if not exists updated_at timestamptz not null default now();
 
-update public.tasks
-set status = case when completed then 'sent' else 'pending' end
-where status is null
-   or status in ('completed', 'in_progress', 'cancelled');
+-- Preserve terminal state. Never turn cancelled work back into pending work.
+update public.tasks set status = case when completed then 'sent' else 'pending' end
+where status is null;
+update public.tasks set status = 'sent', completed = true
+where status = 'completed';
+update public.tasks set status = 'calling', completed = false
+where status = 'in_progress';
+
+alter table public.tasks drop constraint if exists tasks_status_check;
+alter table public.tasks add constraint tasks_status_check
+  check (status in ('pending', 'calling', 'sent', 'missed_offline', 'failed', 'cancelled'));
+
+create or replace function public.sync_task_execution_state()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+  if tg_op = 'INSERT' or new.status is distinct from old.status then
+    new.completed := new.status = 'sent';
+  elsif new.completed is distinct from old.completed then
+    new.status := case when new.completed then 'sent' else 'pending' end;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists sync_task_execution_state on public.tasks;
+create trigger sync_task_execution_state
+before insert or update of status, completed on public.tasks
+for each row execute function public.sync_task_execution_state();
 
 create index if not exists tasks_user_id_idx
   on public.tasks (user_id);

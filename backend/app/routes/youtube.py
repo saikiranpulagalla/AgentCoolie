@@ -5,7 +5,7 @@ Also serves as webhook proxy for chat messages.
 
 from fastapi import APIRouter, HTTPException, status, Request, Depends, Header
 from pydantic import BaseModel, Field
-from typing import Optional, List
+from typing import Optional
 from app.services import (
     gemini_service,
     firebase_service,
@@ -14,7 +14,7 @@ from app.services import (
     redis_memory_service,
     plan_service,
 )
-from app.services.ai_service import extract_pdf_text_with_metadata
+from app.services.pdf_parser_service import extract_pdf_bytes_isolated
 from app.core.config import settings
 import logging
 import json
@@ -494,9 +494,12 @@ async def webhook_proxy(
             _enforce_upload_size(str(pdf_attachment.get("name") or "PDF"), pdf_size)
             plan = await plan_service.consume_upload(user_id, "pdf", pdf_size)
             max_pages = int(plan.get("caps", {}).get("max_pdf_pages") or 25)
-            pdf_info = await asyncio.to_thread(
-                extract_pdf_text_with_metadata,
-                pdf_base64,
+            try:
+                pdf_bytes = base64.b64decode(pdf_base64, validate=True)
+            except Exception as e:
+                raise HTTPException(status_code=400, detail="PDF attachment is not valid base64") from e
+            pdf_info = await extract_pdf_bytes_isolated(
+                pdf_bytes,
                 max_pages=max_pages,
             )
             pdf_text = str(pdf_info.get("text") or "")
@@ -521,11 +524,9 @@ async def webhook_proxy(
             pdf_bytes = await pdf_file.read()
             _enforce_upload_size(str(getattr(pdf_file, "filename", None) or "PDF"), len(pdf_bytes))
             plan = await plan_service.consume_upload(user_id, "pdf", len(pdf_bytes))
-            pdf_base64 = base64.b64encode(pdf_bytes).decode("ascii")
             max_pages = int(plan.get("caps", {}).get("max_pdf_pages") or 25)
-            pdf_info = await asyncio.to_thread(
-                extract_pdf_text_with_metadata,
-                pdf_base64,
+            pdf_info = await extract_pdf_bytes_isolated(
+                pdf_bytes,
                 max_pages=max_pages,
             )
             pdf_text = str(pdf_info.get("text") or "")

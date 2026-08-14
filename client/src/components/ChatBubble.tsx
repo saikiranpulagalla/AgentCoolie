@@ -222,108 +222,36 @@ function renderInlineMarkdown(text: string): React.ReactNode {
 
   const parts: React.ReactNode[] = [];
   let lastIndex = 0;
-
-  // Pattern to match: **bold**, __bold__, *italic*, _italic_, `code`, [link](url)
-  const patterns = [
-    { regex: /\*\*(.+?)\*\*/g, type: 'bold' },
-    { regex: /__(.+?)__/g, type: 'bold' },
-    { regex: /\*(.+?)\*/g, type: 'italic' },
-    { regex: /_(.+?)_/g, type: 'italic' },
-    { regex: /`(.+?)`/g, type: 'code' },
-    { regex: /\[(.+?)\]\((.+?)\)/g, type: 'link' },
-    { regex: /(https?:\/\/[^\s]+)/g, type: 'url' },
-  ];
-
-  // Process all patterns
-  let result = text;
-  
-  // Handle bold
-  result = result.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
-  result = result.replace(/__(.+?)__/g, '<strong>$1</strong>');
-  
-  // Handle italic (but not inside bold)
-  result = result.replace(/(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)/g, '<em>$1</em>');
-  result = result.replace(/(?<!_)_(?!_)(.+?)(?<!_)_(?!_)/g, '<em>$1</em>');
-  
-  // Handle code
-  result = result.replace(/`(.+?)`/g, '<code>$1</code>');
-  
-  // Handle links
-  result = result.replace(/\[(.+?)\]\((.+?)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
-  
-  // Handle URLs
-  result = result.replace(/(https?:\/\/[^\s]+)/g, '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>');
-
-  // Convert HTML to React elements
-  return <MarkdownHTML html={result} />;
-}
-
-/**
- * Component to render HTML safely as React elements
- */
-function MarkdownHTML({ html }: { html: string }) {
-  const parts: React.ReactNode[] = [];
-  let lastIndex = 0;
-
-  // Simple regex to find HTML tags
-  const tagRegex = /<(\w+)(?:\s+[^>]*)?>([^<]*)<\/\1>|<a\s+href="([^"]+)"[^>]*>([^<]+)<\/a>/g;
-  let match;
-
-  while ((match = tagRegex.exec(html)) !== null) {
-    // Add text before the tag
+  const tokenPattern = /\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)|(https?:\/\/[^\s<]+)|\*\*([^*]+)\*\*|__([^_]+)__|`([^`]+)`|\*([^*]+)\*|_([^_]+)_/g;
+  let match: RegExpExecArray | null;
+  while ((match = tokenPattern.exec(text)) !== null) {
     if (match.index > lastIndex) {
-      parts.push(html.substring(lastIndex, match.index));
+      parts.push(text.substring(lastIndex, match.index));
     }
-
-    if (match[0].startsWith('<a')) {
-      // Link
-      const href = safeExternalUrl(match[3], true);
+    const markdownLabel = match[1];
+    const candidateUrl = match[2] || match[3];
+    if (candidateUrl) {
+      const normalizedCandidate = candidateUrl.replace(/[.,;!?]+$/, '');
+      const href = safeExternalUrl(normalizedCandidate, true);
+      const label = markdownLabel || candidateUrl;
       parts.push(
         href ? (
-          <a
-            key={`link-${parts.length}`}
-            href={href}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-primary underline hover:text-primary/80"
-          >
-            {match[4]}
+          <a key={`link-${parts.length}`} href={href} target="_blank" rel="noopener noreferrer" className="text-primary underline hover:text-primary/80">
+            {label}
           </a>
-        ) : <span key={`link-${parts.length}`}>{match[4]}</span>
+        ) : <span key={`link-${parts.length}`}>{label}</span>
       );
-    } else if (match[1] === 'strong') {
-      // Bold
-      parts.push(
-        <strong key={`strong-${parts.length}`} className="font-bold">
-          {match[2]}
-        </strong>
-      );
-    } else if (match[1] === 'em') {
-      // Italic
-      parts.push(
-        <em key={`em-${parts.length}`} className="italic">
-          {match[2]}
-        </em>
-      );
-    } else if (match[1] === 'code') {
-      // Code
-      parts.push(
-        <code
-          key={`code-${parts.length}`}
-          className="bg-muted px-1.5 py-0.5 rounded text-sm font-mono"
-        >
-          {match[2]}
-        </code>
-      );
+      const trailing = candidateUrl.slice(normalizedCandidate.length);
+      if (trailing) parts.push(trailing);
+    } else if (match[4] || match[5]) {
+      parts.push(<strong key={`strong-${parts.length}`} className="font-bold">{match[4] || match[5]}</strong>);
+    } else if (match[6]) {
+      parts.push(<code key={`code-${parts.length}`} className="bg-muted px-1.5 py-0.5 rounded text-sm font-mono">{match[6]}</code>);
+    } else {
+      parts.push(<em key={`em-${parts.length}`} className="italic">{match[7] || match[8]}</em>);
     }
-
-    lastIndex = tagRegex.lastIndex;
+    lastIndex = tokenPattern.lastIndex;
   }
-
-  // Add remaining text
-  if (lastIndex < html.length) {
-    parts.push(html.substring(lastIndex));
-  }
-
+  if (lastIndex < text.length) parts.push(text.substring(lastIndex));
   return <>{parts}</>;
 }

@@ -18,6 +18,14 @@ export function useMicrophone(options?: {
   const recordedChunksRef = useRef<BlobPart[]>([]);
   const recordingStartRef = useRef<number | null>(null);
   const recordingTimerRef = useRef<number | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const onRecordingReadyRef = useRef(onRecordingReady);
+  const MAX_RECORDING_MS = 60_000;
+  const MAX_RECORDING_BYTES = 10 * 1024 * 1024;
+
+  useEffect(() => {
+    onRecordingReadyRef.current = onRecordingReady;
+  }, [onRecordingReady]);
 
   useEffect(() => {
     const supported = typeof window !== 'undefined' && 'mediaDevices' in navigator && !!navigator.mediaDevices?.getUserMedia && typeof (window as any).MediaRecorder !== 'undefined';
@@ -47,6 +55,17 @@ export function useMicrophone(options?: {
         try { permStatus.onchange = null; } catch {}
         permStatus = null;
       }
+      stopRecordingTimer();
+      const recorder = mediaRecorderRef.current;
+      if (recorder) {
+        recorder.ondataavailable = null;
+        recorder.onstop = null;
+        if (recorder.state !== 'inactive') {
+          try { recorder.stop(); } catch {}
+        }
+      }
+      streamRef.current?.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
     };
   }, []);
 
@@ -57,7 +76,14 @@ export function useMicrophone(options?: {
     recordingStartRef.current = Date.now();
     stopRecordingTimer();
     recordingTimerRef.current = window.setInterval(() => {
-      if (recordingStartRef.current) setRecordingMs(Date.now() - recordingStartRef.current);
+      if (recordingStartRef.current) {
+        const elapsed = Date.now() - recordingStartRef.current;
+        setRecordingMs(elapsed);
+        if (elapsed >= MAX_RECORDING_MS && mediaRecorderRef.current?.state === 'recording') {
+          mediaRecorderRef.current.stop();
+          setIsRecording(false);
+        }
+      }
     }, 200);
   };
   const stopRecordingTimer = () => {
@@ -72,6 +98,10 @@ export function useMicrophone(options?: {
     setRecordingMs(0);
     try {
       const blob = new Blob(recordedChunksRef.current, { type: mediaRecorder.mimeType || 'audio/webm' });
+      if (blob.size > MAX_RECORDING_BYTES) {
+        setError('Recording is too large. Keep voice messages under one minute.');
+        return null;
+      }
       const dataUrl = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
         reader.onloadend = () => resolve(String(reader.result));
@@ -80,7 +110,7 @@ export function useMicrophone(options?: {
       });
       const ext = (blob.type.includes('ogg') ? 'ogg' : blob.type.includes('mp3') ? 'mp3' : blob.type.includes('mp4') ? 'm4a' : 'webm');
       const attachment: Attachment = { name: `voice-${new Date().toISOString()}.${ext}`, mime: blob.type || 'audio/webm', url: dataUrl };
-      if (onRecordingReady) onRecordingReady(attachment);
+      onRecordingReadyRef.current?.(attachment);
       return attachment;
     } catch (e) {
       setError('Failed to save recording.');
@@ -97,6 +127,7 @@ export function useMicrophone(options?: {
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      streamRef.current = stream;
   const mrClass = (window as any).MediaRecorder as typeof MediaRecorder;
   const chosen = PREFER.find((t) => (mrClass as any).isTypeSupported?.(t));
       const mediaRecorder = new mrClass(stream, chosen ? { mimeType: chosen } : undefined);
@@ -105,6 +136,7 @@ export function useMicrophone(options?: {
       mediaRecorder.onstop = async () => {
         await _finalizeRecording(mediaRecorder);
         stream.getTracks().forEach((t) => t.stop());
+        streamRef.current = null;
       };
       mediaRecorderRef.current = mediaRecorder;
       mediaRecorder.start();
@@ -129,6 +161,7 @@ export function useMicrophone(options?: {
         for (const mic of mics) {
           try {
             const s = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: { exact: mic.deviceId } } });
+            streamRef.current = s;
             const mrClass2 = (window as any).MediaRecorder as typeof MediaRecorder;
             const chosen2 = PREFER.find((t) => (mrClass2 as any).isTypeSupported?.(t));
             const mediaRecorder = new mrClass2(s, chosen2 ? { mimeType: chosen2 } : undefined);
@@ -137,6 +170,7 @@ export function useMicrophone(options?: {
             mediaRecorder.onstop = async () => {
               await _finalizeRecording(mediaRecorder);
               s.getTracks().forEach((t) => t.stop());
+              streamRef.current = null;
             };
             mediaRecorderRef.current = mediaRecorder;
             mediaRecorder.start();

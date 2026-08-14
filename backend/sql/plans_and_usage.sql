@@ -46,14 +46,37 @@ create or replace function public.consume_usage_quota(
 returns jsonb
 language plpgsql
 security definer
-set search_path = public
+set search_path = ''
 as $$
 declare
     v_day_used integer := 0;
     v_month_used integer := 0;
-    v_amount integer := greatest(1, coalesce(p_amount, 1));
+    v_amount integer;
 begin
-    perform pg_advisory_xact_lock(hashtextextended(p_user_id || ':' || p_feature, 0));
+    if p_user_id is null or length(btrim(p_user_id)) not between 1 and 128 then
+        raise exception 'p_user_id must contain between 1 and 128 characters' using errcode = '22023';
+    end if;
+    if p_feature is null or length(btrim(p_feature)) not between 1 and 80 then
+        raise exception 'p_feature must contain between 1 and 80 characters' using errcode = '22023';
+    end if;
+    if p_amount is null or p_amount not between 1 and 100 then
+        raise exception 'p_amount must be between 1 and 100' using errcode = '22023';
+    end if;
+    if p_metadata is null or pg_catalog.jsonb_typeof(p_metadata) <> 'object'
+       or pg_catalog.pg_column_size(p_metadata) > 8192 then
+        raise exception 'p_metadata must be a JSON object no larger than 8 KiB' using errcode = '22023';
+    end if;
+    if p_day_limit is not null and (p_day_limit not between 0 and 1000000 or p_day_start is null) then
+        raise exception 'p_day_limit requires p_day_start and must be between 0 and 1000000' using errcode = '22023';
+    end if;
+    if p_month_limit is not null and (p_month_limit not between 0 and 1000000 or p_month_start is null) then
+        raise exception 'p_month_limit requires p_month_start and must be between 0 and 1000000' using errcode = '22023';
+    end if;
+
+    v_amount := p_amount;
+    perform pg_catalog.pg_advisory_xact_lock(
+        pg_catalog.hashtextextended(btrim(p_user_id) || ':' || btrim(p_feature), 0)
+    );
 
     if p_day_limit is not null then
         select coalesce(sum(amount), 0)
@@ -64,7 +87,7 @@ begin
            and occurred_at >= p_day_start;
 
         if v_day_used + v_amount > p_day_limit then
-            return jsonb_build_object(
+            return pg_catalog.jsonb_build_object(
                 'allowed', false,
                 'period', 'day',
                 'used', v_day_used,
@@ -82,7 +105,7 @@ begin
            and occurred_at >= p_month_start;
 
         if v_month_used + v_amount > p_month_limit then
-            return jsonb_build_object(
+            return pg_catalog.jsonb_build_object(
                 'allowed', false,
                 'period', 'month',
                 'used', v_month_used,
@@ -92,9 +115,9 @@ begin
     end if;
 
     insert into public.usage_events (user_id, feature, amount, metadata)
-    values (p_user_id, p_feature, v_amount, coalesce(p_metadata, '{}'::jsonb));
+    values (btrim(p_user_id), btrim(p_feature), v_amount, p_metadata);
 
-    return jsonb_build_object(
+    return pg_catalog.jsonb_build_object(
         'allowed', true,
         'day_used', v_day_used + v_amount,
         'month_used', v_month_used + v_amount
@@ -102,8 +125,26 @@ begin
 end;
 $$;
 
-revoke all on function public.consume_usage_quota(text, text, integer, jsonb, timestamptz, integer, timestamptz, integer) from anon;
-revoke all on function public.consume_usage_quota(text, text, integer, jsonb, timestamptz, integer, timestamptz, integer) from authenticated;
+revoke all on function public.consume_usage_quota(text, text, integer, jsonb, timestamptz, integer, timestamptz, integer)
+  from public, anon, authenticated;
+grant execute on function public.consume_usage_quota(text, text, integer, jsonb, timestamptz, integer, timestamptz, integer)
+  to service_role;
+
+do $$
+begin
+    if pg_catalog.has_function_privilege(
+        'anon',
+        'public.consume_usage_quota(text,text,integer,jsonb,timestamptz,integer,timestamptz,integer)',
+        'EXECUTE'
+    ) or pg_catalog.has_function_privilege(
+        'authenticated',
+        'public.consume_usage_quota(text,text,integer,jsonb,timestamptz,integer,timestamptz,integer)',
+        'EXECUTE'
+    ) then
+        raise exception 'consume_usage_quota must not be executable by client roles';
+    end if;
+end;
+$$;
 
 create or replace function public.set_updated_at()
 returns trigger as $$

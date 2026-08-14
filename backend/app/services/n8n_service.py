@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import re
+import uuid
 from typing import Any
 
-import aiohttp
+import httpx
 
 from app.core.config import settings
 from app.services.plan_service import plan_service
@@ -17,8 +20,7 @@ from app.services.tool_audit_service import tool_audit_service
 logger = logging.getLogger(__name__)
 
 GMAIL_ACTIONS = frozenset({
-    "send", "list", "get", "listByLabel", "markRead", "markUnread",
-    "addLabel", "removeLabel", "delete", "reply", "search",
+    "send", "list", "get", "listByLabel", "search",
 })
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}")
 _MESSAGE_ID_RE = re.compile(r"[A-Za-z0-9_-]{6,256}")
@@ -73,18 +75,18 @@ class N8NService:
         if payload.get("userId"):
             headers["x-user-id"] = str(payload["userId"])
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=45)) as session:
-                async with session.post(url, json=payload, headers=headers) as response:
-                    text = await response.text()
-                    try:
-                        body = await response.json(content_type=None)
-                    except Exception:
-                        body = {"text": text}
-                    return {
-                        "ok": 200 <= response.status < 300,
-                        "status": response.status,
-                        "body": body,
-                    }
+            async with httpx.AsyncClient(timeout=httpx.Timeout(45.0)) as client:
+                response = await client.post(url, json=payload, headers=headers)
+                text = response.text
+                try:
+                    body = response.json()
+                except Exception:
+                    body = {"text": text}
+                return {
+                    "ok": 200 <= response.status_code < 300,
+                    "status": response.status_code,
+                    "body": body,
+                }
         except Exception as e:
             logger.warning(f"n8n webhook request failed for {url}: {e}")
             return {
@@ -213,6 +215,7 @@ class N8NService:
         message: str,
         action: str | None = None,
         payload: dict[str, Any] | None = None,
+        operation_id: str | None = None,
     ) -> dict[str, Any]:
         if not await supabase_service.get_credentials(user_id, "gmail"):
             await tool_audit_service.record(
@@ -260,16 +263,60 @@ class N8NService:
             )
             return {"ok": False, "status": 400, "message": str(e)}
 
+        operation_id = str(operation_id or uuid.uuid4())
+        operation_created = False
+        if action == "send":
+            operation_hash = hashlib.sha256(
+                json.dumps(
+                    {"action": action, "payload": planned_payload},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest()
+            operation, operation_created = await supabase_service.reserve_external_operation(
+                user_id,
+                "gmail",
+                operation_id,
+                operation_hash,
+            )
+            if not operation_created:
+                operation_status = operation.get("status")
+                if operation_status == "succeeded":
+                    return dict(operation.get("result") or {})
+                if operation_status == "failed":
+                    return dict(operation.get("result") or {
+                        "ok": False,
+                        "status": 409,
+                        "message": "This Gmail operation already failed.",
+                    })
+                return {
+                    "ok": False,
+                    "status": 409,
+                    "message": "This Gmail operation is in progress or has an unknown delivery outcome.",
+                    "operation_id": operation_id,
+                }
+
         feature = "gmail_reads"
         if action in {"send", "reply", "delete"}:
             feature = "gmail_sends"
         elif action == "draft":
             feature = "gmail_drafts"
-        await plan_service.check_and_consume(
-            user_id,
-            feature,
-            metadata={"source": "n8n_gmail", "action": action},
-        )
+        try:
+            await plan_service.check_and_consume(
+                user_id,
+                feature,
+                metadata={"source": "n8n_gmail", "action": action},
+            )
+        except Exception:
+            if operation_created:
+                await supabase_service.complete_external_operation(
+                    user_id,
+                    "gmail",
+                    operation_id,
+                    status="failed",
+                    result={"ok": False, "status": 403, "message": "Usage admission failed."},
+                )
+            raise
 
         await tool_audit_service.record(
             user_id,
@@ -286,10 +333,30 @@ class N8NService:
                 "message": message,
                 "action": action,
                 "payload": planned_payload,
+                "operationId": operation_id,
             },
         )
         result["action"] = action
-        result["payload"] = planned_payload
+        result["payload"] = {
+            key: value for key, value in planned_payload.items() if key not in {"body", "raw"}
+        }
+        result["operation_id"] = operation_id
+        if operation_created:
+            operation_status = "succeeded" if result.get("ok") else (
+                "unknown" if result.get("status") == 502 else "failed"
+            )
+            provider_id = None
+            result_body = result.get("body")
+            if isinstance(result_body, dict) and isinstance(result_body.get("data"), dict):
+                provider_id = str(result_body["data"].get("id") or "") or None
+            await supabase_service.complete_external_operation(
+                user_id,
+                "gmail",
+                operation_id,
+                status=operation_status,
+                result=result,
+                provider_id=provider_id,
+            )
         await tool_audit_service.record(
             user_id,
             tool="gmail",

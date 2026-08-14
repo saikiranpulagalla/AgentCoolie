@@ -220,8 +220,10 @@ export function ChatProvider({
     const targetConversationId = conversationId ?? currentConversationIdRef.current;
     setConversations((prev) => {
       let idx = prev.findIndex((c) => c.id === targetConversationId);
-      // if no current conversation, create one
+      // A late response for an explicitly selected chat must never resurrect a
+      // conversation the user has deleted in the meantime.
       if (idx === -1) {
+        if (conversationId) return prev;
         const limit = activeChatLimitRef.current || 5;
         if (prev.length >= limit) {
           const fallbackId = currentConversationIdRef.current || prev[prev.length - 1]?.id || null;

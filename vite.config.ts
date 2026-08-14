@@ -3,13 +3,19 @@ import react from "@vitejs/plugin-react";
 import path from "path";
 
 export default defineConfig(({ command, mode }) => {
-  const env = loadEnv(mode, process.cwd(), "");
+  // Deployment platforms provide Vite variables through process.env rather
+  // than checked-in .env files. Explicit process values take precedence.
+  const env = { ...loadEnv(mode, process.cwd(), ""), ...process.env };
   const configuredApiUrl = env.VITE_API_URL?.trim();
+  const firebaseStorageBucket = env.VITE_FIREBASE_STORAGE_BUCKET?.trim();
   if (command === "build" && mode === "production" && !configuredApiUrl) {
     throw new Error("VITE_API_URL must be set for a production frontend build.");
   }
   if (command === "build" && mode === "production" && configuredApiUrl && !configuredApiUrl.startsWith("https://")) {
     throw new Error("VITE_API_URL must use https:// for a production frontend build.");
+  }
+  if (command === "build" && mode === "production" && !firebaseStorageBucket) {
+    throw new Error("VITE_FIREBASE_STORAGE_BUCKET must be set to the exact Firebase Storage bucket name.");
   }
   const apiUrl = configuredApiUrl || "http://127.0.0.1:8000";
 

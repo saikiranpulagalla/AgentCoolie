@@ -50,3 +50,15 @@ async def get_notifications(
                 detail="Could not reach Supabase. Check internet/DNS and SUPABASE_URL in .env.",
             )
         raise HTTPException(status_code=500, detail="Failed to fetch notifications")
+
+
+@router.delete("")
+async def clear_notifications(user_id: str = Depends(get_current_user)) -> dict:
+    try:
+        deleted = await supabase_service.delete_notifications(user_id)
+        return {"status": "success", "deleted": deleted}
+    except Exception as e:
+        logger.error(f"Failed to clear notifications: {e}")
+        if is_connectivity_error(e):
+            raise HTTPException(status_code=503, detail="Could not reach Supabase.")
+        raise HTTPException(status_code=500, detail="Failed to clear notifications")

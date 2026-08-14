@@ -1,31 +1,12 @@
-"""
-LangChain-based agents for automated task execution.
-"""
+"""Agent implementations for chat and task execution."""
 
 import logging
 import re
 from typing import Optional, Any, Dict
-from app.core.config import settings
 from app.services import gemini_service, web_search_service
 from app.services.tracing_service import traceable
 
 logger = logging.getLogger(__name__)
-
-# Try to import LangChain components - make optional for development
-try:
-    from langchain.memory import ConversationBufferMemory
-except ImportError:
-    ConversationBufferMemory = None
-    logger.info("Optional LangChain memory is unavailable; Redis short-term memory remains active.")
-
-try:
-    from langchain.chat_models import ChatOpenAI
-except ImportError:
-    try:
-        from langchain_openai import ChatOpenAI
-    except ImportError:
-        ChatOpenAI = None
-
 
 class ChatAgent:
     """Main conversational AI agent."""
@@ -82,24 +63,6 @@ Remember: You're here to make the user's life easier and more productive."""
         """
         self.user_id = user_id
         
-        # Initialize memory if LangChain is available
-        if ConversationBufferMemory:
-            self.memory = ConversationBufferMemory(memory_key="chat_history", return_messages=True)
-        else:
-            self.memory = None
-
-        # Initialize LLM (use OpenAI if available and installed, otherwise use Gemini service)
-        self.llm = None
-        if settings.OPENAI_API_KEY and ChatOpenAI:
-            try:
-                self.llm = ChatOpenAI(
-                    api_key=settings.OPENAI_API_KEY,
-                    model=settings.OPENAI_MODEL,
-                    temperature=0.7,
-                )
-            except Exception as e:
-                logger.warning(f"ChatOpenAI initialization failed: {e}")
-
         logger.info(f"Chat agent initialized for user {user_id}")
 
     def _format_short_memory(self, context: Optional[list[dict[str, str]]]) -> str:
@@ -245,9 +208,6 @@ Respond as AgentCoolie, keeping the guidelines above in mind. You have web searc
             response = await gemini_service.analyze_text(user_message, prompt=full_prompt)
             
             # Add to memory if available
-            if self.memory:
-                self.memory.save_context({"input": user_message}, {"output": response})
-            
             return response
         except Exception as e:
             # Gracefully handle Gemini API errors

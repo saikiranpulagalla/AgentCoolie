@@ -6,7 +6,6 @@ Supports environment variables and .env file loading.
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from typing import Optional
 from pathlib import Path
-import os
 
 
 class Settings(BaseSettings):
@@ -15,8 +14,8 @@ class Settings(BaseSettings):
     # Server
     HOST: str = "0.0.0.0"
     PORT: int = 8000
-    ENV: str = "development"
-    DEBUG: bool = True
+    ENV: str = "production"
+    DEBUG: bool = False
     APP_TIMEZONE: str = "Asia/Kolkata"
 
     # Firebase
@@ -34,11 +33,12 @@ class Settings(BaseSettings):
     GOOGLE_AI_API_KEY: Optional[str] = None
     GOOGLE_AI_API_FALLBACK_KEY: Optional[str] = None
     GROQ_API_KEY: Optional[str] = None
-    GROQ_MODEL: str = "llama-3.1-8b-instant"
+    GROQ_MODEL: str = "openai/gpt-oss-20b"
     
     # AI Models (configurable)
-    GEMINI_MODEL: str = "gemini-1.5-flash"  # gemini-1.5-flash, gemini-1.5-pro, gemini-2.0-flash
-    GEMINI_VISION_MODEL: str = "gemini-1.5-flash"  # Vision model for image analysis
+    GEMINI_MODEL: str = "gemini-3.6-flash"
+    GEMINI_VISION_MODEL: str = "gemini-3.6-flash"
+    AI_PROVIDER_MAX_CONCURRENCY: int = 4
     OPENAI_MODEL: str = "gpt-4o-mini"  # gpt-4o, gpt-4o-mini, gpt-4-turbo
 
     # Observability
@@ -63,6 +63,7 @@ class Settings(BaseSettings):
     TWILIO_ACCOUNT_SID: Optional[str] = None
     TWILIO_AUTH_TOKEN: Optional[str] = None
     TWILIO_FROM_NUMBER: Optional[str] = None
+    TWILIO_VERIFY_SERVICE_SID: Optional[str] = None
     TWILIO_WHATSAPP_FROM: Optional[str] = None
     TWILIO_VALIDATE_WEBHOOK_SIGNATURE: bool = True
     CALL_REMINDER_POLL_INTERVAL_SECONDS: int = 30
@@ -81,7 +82,7 @@ class Settings(BaseSettings):
     N8N_TOOL_SECRET: Optional[str] = None
 
     # Short-term chat memory
-    REDIS_URL: Optional[str] = "redis://localhost:6379/0"
+    REDIS_URL: Optional[str] = None
     REDIS_MEMORY_TTL_SECONDS: int = 86400
     REDIS_MEMORY_CONTEXT_EXCHANGES: int = 5
     REDIS_MEMORY_MAX_MESSAGES: int = 30
@@ -107,9 +108,10 @@ class Settings(BaseSettings):
     MAX_ATTACHMENT_CONTEXT_CHARS: int = 60000
     MAX_IMAGE_PIXELS: int = 40_000_000
     AI_REQUEST_TIMEOUT_SECONDS: int = 60
+    PDF_PARSE_TIMEOUT_SECONDS: int = 20
 
     # CORS
-    CORS_ORIGINS: list[str] = ["http://localhost:5173", "http://localhost:8000"]
+    CORS_ORIGINS: list[str] = []
 
     # Pydantic v2 config
     model_config = SettingsConfigDict(
@@ -144,10 +146,14 @@ class Settings(BaseSettings):
             errors.append("SESSION_SECRET_KEY must be at least 32 characters in production.")
         if "*" in [origin.strip() for origin in self.CORS_ORIGINS]:
             errors.append("CORS_ORIGINS must not contain '*' when credentials are allowed.")
+        if not self.CORS_ORIGINS:
+            errors.append("CORS_ORIGINS must contain at least one explicit HTTPS frontend origin.")
         if not self.TWILIO_VALIDATE_WEBHOOK_SIGNATURE:
             errors.append("TWILIO_VALIDATE_WEBHOOK_SIGNATURE must be true in production.")
         if self.DEMO_BILLING_ENABLED:
             errors.append("DEMO_BILLING_ENABLED must be false in production.")
+        if not 1 <= self.AI_PROVIDER_MAX_CONCURRENCY <= 32:
+            errors.append("AI_PROVIDER_MAX_CONCURRENCY must be between 1 and 32.")
         if self.REDIS_URL and not self.REDIS_URL.lower().startswith("rediss://"):
             errors.append("REDIS_URL must use rediss:// outside local development.")
         for origin in self.CORS_ORIGINS:

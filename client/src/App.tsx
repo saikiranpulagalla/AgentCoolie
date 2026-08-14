@@ -138,7 +138,7 @@ function AuthenticatedAppProviders() {
   }
 
   return (
-    <ChatProvider userId={user.uid}>
+    <ChatProvider key={user.uid} userId={user.uid}>
       <AppContent />
     </ChatProvider>
   );

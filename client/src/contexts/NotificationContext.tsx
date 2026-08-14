@@ -36,6 +36,15 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
         if (!res.ok) return;
         const data = await res.json();
         if (Array.isArray(data)) {
+          try {
+            const saved = JSON.parse(localStorage.getItem(`agentcoolie:app-preferences:${user.uid}`) || "{}");
+            if (saved.notifications === false) {
+              setNotifications([]);
+              return;
+            }
+          } catch {
+            // Default to enabled when local preferences are unavailable.
+          }
           // transform rows
           const rows = data.map((r: any) => ({ id: r.id, title: r.message.slice(0,40), description: r.message, type: r.type, completedAt: r.delivered_at ? new Date(r.delivered_at) : new Date(r.created_at) } as Notification));
           setNotifications(rows);
@@ -50,7 +59,10 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
     setNotifications((prev) => [n, ...prev.filter((x) => x.id !== n.id)]);
   };
 
-  const clearNotifications = () => setNotifications([]);
+  const clearNotifications = async () => {
+    const response = await apiFetch('/api/notifications', { method: 'DELETE' });
+    if (response.ok) setNotifications([]);
+  };
 
   return (
     <NotificationContext.Provider value={{ notifications, addNotification, clearNotifications }}>

@@ -2,11 +2,12 @@
 Task management routes.
 """
 
-from fastapi import APIRouter, Depends, HTTPException, status, Header
+from fastapi import APIRouter, Depends, HTTPException, Header
 from app.models import Task, TaskCreate, TaskUpdate
 from app.services import supabase_service, firebase_service, plan_service
 from app.services.supabase_service import is_connectivity_error
 from app.agents import TaskAgent
+from app.core.config import settings
 import logging
 
 logger = logging.getLogger(__name__)
@@ -105,8 +106,16 @@ async def create_task_from_text(
     try:
         if not user_id:
             raise HTTPException(status_code=401, detail="Invalid token: missing uid")
+        text = str(request.get("text") or "").strip()
+        if not text or len(text) > settings.MAX_CHAT_MESSAGE_CHARS:
+            raise HTTPException(status_code=400, detail="Task text is required and must fit the configured message limit")
+        await plan_service.ensure_active_task_slot(user_id)
+        await plan_service.check_and_consume(
+            user_id,
+            "task_creations",
+            metadata={"source": "tasks_from_text_admission"},
+        )
         agent = TaskAgent(user_id)
-        text = request.get("text", "")
 
         # Extract task details from text
         task_details = await agent.create_from_text(text)
@@ -114,7 +123,6 @@ async def create_task_from_text(
         # Save task to database
         if task_details.get("status") == "success":
             task_data = task_details.get("task", {})
-            await plan_service.ensure_active_task_slot(user_id)
             if task_data.get("type") == "gmail":
                 raise HTTPException(
                     status_code=400,
@@ -122,11 +130,6 @@ async def create_task_from_text(
                 )
             if task_data.get("type") == "whatsapp":
                 await plan_service.ensure_feature_available(user_id, "whatsapp_messages")
-            await plan_service.check_and_consume(
-                user_id,
-                "task_creations",
-                metadata={"source": "tasks_from_text", "task_type": task_data.get("type", "general")},
-            )
             saved_task = await supabase_service.create_task(
                 user_id=user_id,
                 title=task_data.get("title", "Untitled"),

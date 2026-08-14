@@ -9,7 +9,7 @@ export function NotificationBell() {
   return (
     <Popover>
       <PopoverTrigger asChild>
-        <Button variant="ghost" size="icon" className="relative">
+        <Button variant="ghost" size="icon" className="relative" aria-label="Notifications" title="Notifications">
           <Bell className="h-6 w-6" />
           {notifications.length > 0 && (
             <span className="absolute top-0 right-0 h-2 w-2 rounded-full bg-destructive" />
@@ -20,7 +20,7 @@ export function NotificationBell() {
         <Card className="p-4">
           <div className="flex items-center justify-between mb-2">
             <span className="font-semibold">Notifications</span>
-            <Button variant="outline" size="sm" onClick={clearNotifications}>Clear</Button>
+            <Button variant="outline" size="sm" onClick={() => void clearNotifications()}>Clear</Button>
           </div>
           {notifications.length === 0 ? (
             <div className="text-muted-foreground text-sm">No completed tasks yet.</div>

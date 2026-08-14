@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import asyncio
 import hashlib
 import hmac
 import json
@@ -28,7 +29,6 @@ GMAIL_SCOPES = [
     "https://www.googleapis.com/auth/userinfo.profile",
     "https://www.googleapis.com/auth/gmail.readonly",
     "https://www.googleapis.com/auth/gmail.send",
-    "https://www.googleapis.com/auth/gmail.modify",
 ]
 
 
@@ -227,10 +227,18 @@ async def google_oauth_callback(
             code_verifier=code_verifier,
         )
         flow.redirect_uri = await _redirect_uri()
-        flow.fetch_token(code=code)
+        await asyncio.to_thread(flow.fetch_token, code=code)
         credentials = flow.credentials
-        credential_data = json.loads(credentials.to_json())
-        credential_data["connected_at"] = datetime.now(timezone.utc).isoformat()
+        credential_data = {
+            "refresh_token": credentials.refresh_token,
+            "token_uri": credentials.token_uri,
+            "client_id": credentials.client_id,
+            "scopes": list(credentials.scopes or GMAIL_SCOPES),
+            "expiry": credentials.expiry.isoformat() if credentials.expiry else None,
+            "connected_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if not credential_data["refresh_token"]:
+            raise RuntimeError("Google did not return a refresh token. Revoke the old grant and connect again.")
 
         saved = await supabase_service.save_credentials(user_id, "gmail", credential_data)
         logger.info(

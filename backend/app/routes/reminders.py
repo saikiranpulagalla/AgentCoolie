@@ -130,6 +130,12 @@ def _valid_email(value: str | None) -> str | None:
     return email if re.fullmatch(r"[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}", email) else None
 
 
+def _strict_bool(value: object, *, field: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    raise HTTPException(status_code=400, detail=f"{field} must be a JSON boolean")
+
+
 @router.get("/reminders")
 async def get_reminders(user_id: str = Depends(get_current_user)) -> list[dict]:
     """Return reminders using the frontend's legacy shape."""
@@ -169,29 +175,13 @@ async def create_reminder(
             raise HTTPException(status_code=400, detail="Invalid datetime")
 
     try:
-        notify_by_call = bool(request.get("notify_by_call"))
+        notify_by_call = _strict_bool(request["notify_by_call"], field="notify_by_call") if "notify_by_call" in request else False
         metadata: dict = {}
-        gmail_to = _valid_email(request.get("user_email") or request.get("gmail_to") or request.get("to"))
         if task_type == "gmail":
-            raw_email = str(request.get("user_email") or request.get("gmail_to") or request.get("to") or "").strip()
-            if raw_email and not gmail_to:
-                raise HTTPException(status_code=400, detail="Invalid Gmail recipient email")
-            if not gmail_to:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Gmail tasks need a recipient. Create the email through chat if you want AgentCoolie to draft it first.",
-                )
-            gmail_body = str(request.get("body") or message).strip()
-            gmail_subject = str(request.get("subject") or "Message from AgentCoolie").strip()
-            if not gmail_body or len(gmail_body) > 10000 or len(gmail_subject) > 180:
-                raise HTTPException(status_code=400, detail="Gmail subject or body is invalid or too long")
-            metadata.update({
-                "gmail_action": "send",
-                "gmail_approved_at": datetime.now().astimezone().isoformat(),
-                "gmail_to": gmail_to,
-                "gmail_subject": gmail_subject,
-                "gmail_body": gmail_body,
-            })
+            raise HTTPException(
+                status_code=400,
+                detail="Create scheduled Gmail actions through chat so AgentCoolie can preview and confirm the exact email.",
+            )
         if notify_by_call:
             metadata["notify_by_call"] = True
             if str(request.get("call_phone") or "").strip():
@@ -201,8 +191,6 @@ async def create_reminder(
                 )
 
         await plan_service.ensure_active_task_slot(user_id)
-        if task_type == "gmail":
-            await plan_service.ensure_feature_available(user_id, "gmail_sends")
         if notify_by_call:
             await plan_service.ensure_critical_task_slot(user_id)
             await plan_service.check_and_consume(
@@ -265,7 +253,7 @@ async def update_reminder(
         metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
         if "notify_by_call" in request:
             previous_notify_by_call = bool(metadata.get("notify_by_call") or metadata.get("call_reminder"))
-            next_notify_by_call = bool(request.get("notify_by_call"))
+            next_notify_by_call = _strict_bool(request.get("notify_by_call"), field="notify_by_call")
             if next_notify_by_call and not previous_notify_by_call:
                 await plan_service.ensure_critical_task_slot(user_id)
                 await plan_service.check_and_consume(

@@ -19,6 +19,7 @@ function initFirebaseAppIfNeeded() {
   const API_KEY = (import.meta as any).env?.VITE_FIREBASE_API_KEY ?? nodeEnv.VITE_FIREBASE_API_KEY ?? nodeEnv.FIREBASE_API_KEY;
   const PROJECT_ID = (import.meta as any).env?.VITE_FIREBASE_PROJECT_ID ?? nodeEnv.VITE_FIREBASE_PROJECT_ID ?? nodeEnv.FIREBASE_PROJECT_ID;
   const APP_ID = (import.meta as any).env?.VITE_FIREBASE_APP_ID ?? nodeEnv.VITE_FIREBASE_APP_ID ?? nodeEnv.FIREBASE_APP_ID;
+  const STORAGE_BUCKET = (import.meta as any).env?.VITE_FIREBASE_STORAGE_BUCKET ?? nodeEnv.VITE_FIREBASE_STORAGE_BUCKET;
 
   if ((import.meta as any).env?.DEV) {
     console.debug("Firebase env presence:", { apiKey: !!API_KEY, projectId: !!PROJECT_ID, appId: !!APP_ID });
@@ -33,7 +34,7 @@ function initFirebaseAppIfNeeded() {
     apiKey: API_KEY as string,
     authDomain: `${PROJECT_ID}.firebaseapp.com`,
     projectId: PROJECT_ID as string,
-    storageBucket: `${PROJECT_ID}.appspot.com`,
+    ...(STORAGE_BUCKET ? { storageBucket: STORAGE_BUCKET as string } : {}),
     appId: APP_ID as string,
   };
 

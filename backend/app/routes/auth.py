@@ -2,7 +2,7 @@
 Authentication routes.
 """
 
-from fastapi import APIRouter, Depends, HTTPException, status, Header
+from fastapi import APIRouter, Depends, HTTPException, Header
 from app.models import TokenResponse, FirebaseUser
 from app.services import firebase_service
 import logging

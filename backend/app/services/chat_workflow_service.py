@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import re
+import secrets
+import uuid
 from typing import Any
 
 from fastapi import HTTPException
@@ -17,7 +19,12 @@ from app.services.n8n_service import n8n_service
 from app.services.plan_service import plan_service
 from app.services.redis_memory_service import redis_memory_service
 from app.services.supabase_service import supabase_service
-from app.services.task_intent_service import _fallback_due_date, task_intent_service
+from app.services.task_intent_service import (
+    _clean_task_text,
+    _fallback_due_date,
+    gmail_task_payload_hash,
+    task_intent_service,
+)
 from app.services.tool_audit_service import tool_audit_service
 from app.services.tracing_service import traceable
 from app.services.web_search_service import web_search_service
@@ -56,29 +63,21 @@ def _extract_email(text: str) -> str | None:
     return match.group(0) if match else None
 
 
-def _is_send_confirmation(text: str) -> bool:
-    normalized = " ".join((text or "").lower().split())
-    return normalized in {
-        "confirm",
-        "yes",
-        "ok",
-        "okay",
-        "go ahead",
-        "do it",
-        "proceed",
-        "send",
-        "send it",
-        "ok send",
-        "okay send",
-        "yes send",
-        "send now",
-        "draft and send",
-        "use this draft and send",
-    } or bool(re.search(r"\b(ok|okay|yes|draft)\b.*\bsend\b", normalized))
+def _new_confirmation_token() -> str:
+    return secrets.token_hex(3).upper()
+
+
+def _is_send_confirmation(text: str, token: str | None) -> bool:
+    """Accept only an exact, proposal-bound confirmation code."""
+    normalized = " ".join((text or "").upper().split())
+    expected = str(token or "").strip().upper()
+    return bool(expected) and normalized in {expected, f"CONFIRM {expected}"}
 
 
 def _is_cancel_confirmation(text: str) -> bool:
     normalized = " ".join((text or "").lower().split())
+    if re.search(r"\b(?:do\s+not|don't|dont|never|not)\s+(?:send|proceed|continue)\b", normalized):
+        return True
     return normalized in {
         "cancel",
         "cancel it",
@@ -207,19 +206,33 @@ def _gmail_feature_for_action(action: str | None) -> str:
     return "gmail_reads"
 
 
-def _format_gmail_action_confirmation(action: str, payload: dict[str, Any]) -> str:
+def _format_gmail_action_confirmation(action: str, payload: dict[str, Any], token: str) -> str:
     if action == "send":
         return (
             "I drafted this email. Please confirm before I send it:\n\n"
             f"To: {payload.get('to') or payload.get('recipient') or 'Unknown'}\n"
             f"Subject: {payload.get('subject') or 'Message from AgentCoolie'}\n\n"
             f"{payload.get('body') or ''}\n\n"
-            "Reply with `send` or `confirm` to send it, or `cancel` to discard it."
+            f"Reply with `confirm {token}` to send this exact draft, or `cancel` to discard it."
         )
     return (
         f"This Gmail action (`{action}`) can modify your mailbox. "
-        "Reply with `confirm` to continue, or `cancel` to stop."
+        f"Reply with `confirm {token}` to continue, or `cancel` to stop."
     )
+
+
+def _looks_like_scheduled_gmail_task(text: str) -> bool:
+    lowered = (text or "").lower()
+    return bool(
+        task_intent_service._looks_like_task_request(text)
+        and _fallback_due_date(text)
+        and _extract_email(text)
+        and re.search(r"\b(?:send|email|gmail|mail)\b", lowered)
+    )
+
+
+def _extract_multi_task_items_for_confirmation(text: str) -> bool:
+    return bool(re.search(r"\banother\s+(?:task|reminder|remainder)\b|\btask\s*\d+\b", text, re.I))
 
 
 def _combine_message_with_attachments(message: str, attachment_context: list[str] | None) -> str:
@@ -369,9 +382,10 @@ class ChatWorkflowService:
             action = str(pending.get("action") or "").strip()
             payload = pending.get("payload") if isinstance(pending.get("payload"), dict) else {}
             original_message = str(pending.get("message") or text)
+            confirmation_token = str(pending.get("confirmation_token") or "")
 
             if _is_cancel_confirmation(text):
-                await redis_memory_service.delete_state(user_id, "gmail", conversation_id=conversation_id)
+                await redis_memory_service.consume_state(user_id, "gmail", conversation_id=conversation_id)
                 await tool_audit_service.record(
                     user_id,
                     tool="gmail",
@@ -382,8 +396,16 @@ class ChatWorkflowService:
                 )
                 return "Cancelled. I did not run the Gmail action.", "gmail", {"cancelled": True}
 
-            if not _is_send_confirmation(text):
-                return _format_gmail_action_confirmation(action or "send", payload), "gmail", {"awaiting_confirmation": True}
+            if not _is_send_confirmation(text, confirmation_token):
+                return _format_gmail_action_confirmation(action or "send", payload, confirmation_token), "gmail", {"awaiting_confirmation": True}
+
+            confirmed = await redis_memory_service.consume_state(user_id, "gmail", conversation_id=conversation_id)
+            if not confirmed:
+                return "This confirmation was already used or expired. Please start the Gmail action again.", "gmail", {"expired": True}
+            action = str(confirmed.get("action") or action).strip()
+            payload = confirmed.get("payload") if isinstance(confirmed.get("payload"), dict) else payload
+            original_message = str(confirmed.get("message") or original_message)
+            operation_id = str(confirmed.get("operation_id") or uuid.uuid4())
 
             await tool_audit_service.record(
                 user_id,
@@ -417,8 +439,8 @@ class ChatWorkflowService:
                 original_message,
                 action=action,
                 payload=payload,
+                operation_id=operation_id,
             )
-            await redis_memory_service.delete_state(user_id, "gmail", conversation_id=conversation_id)
             if gmail_tool_result.get("ok"):
                 return _format_n8n_result(gmail_tool_result), "gmail", tool_status
             return str(
@@ -437,6 +459,7 @@ class ChatWorkflowService:
                     "recipient": recipient,
                     "date": details.get("date"),
                     "reason": details.get("reason"),
+                    "operation_id": str(uuid.uuid4()),
                 }
                 await redis_memory_service.set_state(user_id, "gmail", pending, conversation_id=conversation_id)
                 if not recipient:
@@ -475,7 +498,12 @@ class ChatWorkflowService:
             )
             pending["payload"] = payload
 
-        if _is_send_confirmation(text):
+        confirmation_token = str(pending.get("confirmation_token") or "")
+        if _is_send_confirmation(text, confirmation_token):
+            confirmed = await redis_memory_service.consume_state(user_id, "gmail", conversation_id=conversation_id)
+            if not confirmed:
+                return "This confirmation was already used or expired. Please start the Gmail action again.", "gmail", {"expired": True}
+            payload = confirmed.get("payload") if isinstance(confirmed.get("payload"), dict) else payload
             try:
                 await plan_service.ensure_feature_available(user_id, "gmail_sends")
             except HTTPException as e:
@@ -493,8 +521,13 @@ class ChatWorkflowService:
             if not tool_status.get("connected"):
                 return "Gmail is not connected. Go to Settings and connect Gmail first, then ask me again.", "gmail", tool_status
 
-            gmail_tool_result = await n8n_service.run_gmail_action(user_id, text, action="send", payload=payload)
-            await redis_memory_service.delete_state(user_id, "gmail", conversation_id=conversation_id)
+            gmail_tool_result = await n8n_service.run_gmail_action(
+                user_id,
+                text,
+                action="send",
+                payload=payload,
+                operation_id=str(confirmed.get("operation_id") or uuid.uuid4()),
+            )
             if gmail_tool_result.get("ok"):
                 return _format_n8n_result(gmail_tool_result), "gmail", tool_status
             return str(
@@ -503,12 +536,15 @@ class ChatWorkflowService:
                 or "The Gmail workflow is not ready yet."
             ), "gmail", tool_status
 
+        if not confirmation_token:
+            confirmation_token = _new_confirmation_token()
+            pending["confirmation_token"] = confirmation_token
         await redis_memory_service.set_state(user_id, "gmail", pending, conversation_id=conversation_id)
         return (
             "Here is the draft:\n\n"
             f"Subject: {payload['subject']}\n\n"
             f"{payload['body']}\n\n"
-            f"Send this to {payload['to']}?",
+            f"Send this to {payload['to']}? Reply with `confirm {confirmation_token}` to send this exact draft, or `cancel`.",
             "gmail",
             {"configured": True, "connected": True},
         )
@@ -526,6 +562,27 @@ class ChatWorkflowService:
 
         pending = await redis_memory_service.get_state(user_id, "task", conversation_id=conversation_id)
         if pending:
+            if pending.get("intent") == "scheduled_gmail_confirmation":
+                token = str(pending.get("confirmation_token") or "")
+                if _is_cancel_confirmation(text):
+                    await redis_memory_service.consume_state(user_id, "task", conversation_id=conversation_id)
+                    return "Cancelled. I did not create the scheduled Gmail action.", [], None
+                if not _is_send_confirmation(text, token):
+                    return str(pending.get("preview") or "Reply with the displayed confirmation code, or `cancel`."), [], None
+                confirmed = await redis_memory_service.consume_state(user_id, "task", conversation_id=conversation_id)
+                if not confirmed:
+                    return "This confirmation was already used or expired. Please create the task again.", [], "confirmation_expired"
+                task = await task_intent_service.maybe_create_task_from_message(
+                    user_id,
+                    str(confirmed.get("message") or ""),
+                    gmail_approval={
+                        "payload": confirmed.get("payload"),
+                        "payload_hash": confirmed.get("payload_hash"),
+                        "operation_id": confirmed.get("operation_id"),
+                    },
+                )
+                return None, [task] if task else [], None
+
             original = str(pending.get("message") or "").strip()
             combined = f"{original}. {text}".strip()
             if not _fallback_due_date(combined):
@@ -536,6 +593,9 @@ class ChatWorkflowService:
                     conversation_id=conversation_id,
                 )
                 return "Got it. What date and time should I do this?", [], None
+
+            if _looks_like_scheduled_gmail_task(combined):
+                return await self._request_scheduled_gmail_confirmation(user_id, combined, conversation_id)
 
             tasks = await task_intent_service.maybe_create_tasks_from_message(user_id, combined)
             if not tasks:
@@ -550,10 +610,51 @@ class ChatWorkflowService:
             return None, [], None
 
         if _fallback_due_date(text):
+            if _looks_like_scheduled_gmail_task(text):
+                return await self._request_scheduled_gmail_confirmation(user_id, text, conversation_id)
             return None, [], None
 
         await redis_memory_service.set_state(user_id, "task", {"message": text}, conversation_id=conversation_id)
         return "Sure. When should I do this task?", [], None
+
+    async def _request_scheduled_gmail_confirmation(
+        self,
+        user_id: str,
+        message: str,
+        conversation_id: str | None,
+    ) -> tuple[str | None, list[dict[str, Any]], str | None]:
+        if _extract_multi_task_items_for_confirmation(message):
+            return "Create scheduled Gmail actions one at a time so I can show and confirm each exact email.", [], None
+        due_date = _fallback_due_date(message)
+        action, payload, planner_message = n8n_service.plan_gmail_action(_clean_task_text(message))
+        if action != "send" or not payload.get("to") or not payload.get("body") or not due_date:
+            return planner_message or "Please include the recipient, message, date, and time in one request.", [], None
+        token = _new_confirmation_token()
+        operation_id = str(uuid.uuid4())
+        payload_hash = gmail_task_payload_hash(payload, due_date)
+        preview = (
+            "Confirm this scheduled email:\n\n"
+            f"To: {payload['to']}\n"
+            f"Subject: {payload.get('subject') or 'Message from AgentCoolie'}\n"
+            f"Due: {due_date}\n\n"
+            f"{payload['body']}\n\n"
+            f"Reply with `confirm {token}` to create this exact task, or `cancel`."
+        )
+        await redis_memory_service.set_state(
+            user_id,
+            "task",
+            {
+                "intent": "scheduled_gmail_confirmation",
+                "message": message,
+                "payload": payload,
+                "payload_hash": payload_hash,
+                "operation_id": operation_id,
+                "confirmation_token": token,
+                "preview": preview,
+            },
+            conversation_id=conversation_id,
+        )
+        return preview, [], None
 
     @traceable(name="chat_workflow.process", run_type="chain")
     async def process(
@@ -662,6 +763,7 @@ class ChatWorkflowService:
                 elif not tool_status.get("connected"):
                     response = "Gmail is not connected. Go to Settings and connect Gmail first, then ask me again."
                 elif agent_safety_service.is_high_risk_gmail_action(planned_action):
+                    confirmation_token = _new_confirmation_token()
                     await redis_memory_service.set_state(
                         user_id,
                         "gmail",
@@ -670,6 +772,8 @@ class ChatWorkflowService:
                             "action": planned_action,
                             "payload": planned_payload,
                             "message": original_message or effective_message,
+                            "confirmation_token": confirmation_token,
+                            "operation_id": str(uuid.uuid4()),
                         },
                         conversation_id=conversation_id,
                     )
@@ -682,7 +786,7 @@ class ChatWorkflowService:
                         metadata={"payload": planned_payload, "conversation_id": conversation_id},
                     )
                     tool_status = {**tool_status, "awaiting_confirmation": True}
-                    response = _format_gmail_action_confirmation(planned_action, planned_payload)
+                    response = _format_gmail_action_confirmation(planned_action, planned_payload, confirmation_token)
                 else:
                     gmail_tool_result = await n8n_service.run_gmail_action(
                         user_id,
@@ -725,7 +829,12 @@ class ChatWorkflowService:
             response,
             conversation_id=conversation_id,
         )
-        await long_term_memory_service.maybe_save(user_id, original_message or effective_message, response)
+        await long_term_memory_service.maybe_save(
+            user_id,
+            original_message or effective_message,
+            response,
+            conversation_id=conversation_id,
+        )
         assistant_message = None
         if save_messages:
             assistant_message = await self._save_chat_messages(

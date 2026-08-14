@@ -125,6 +125,7 @@ class LongTermMemoryService:
         source: str,
         user_message: str,
         assistant_response: str,
+        conversation_id: str | None = None,
     ) -> None:
         normalized_content = self._normalize_content(content)
         existing = await supabase_service.find_long_term_memory_by_normalized_content(
@@ -132,6 +133,16 @@ class LongTermMemoryService:
             normalized_content=normalized_content,
         )
         if existing:
+            if conversation_id:
+                metadata = existing.get("metadata") if isinstance(existing.get("metadata"), dict) else {}
+                conversation_ids = [str(item) for item in metadata.get("conversation_ids", []) if item]
+                if conversation_id not in conversation_ids:
+                    metadata["conversation_ids"] = [*conversation_ids, conversation_id][-20:]
+                    await supabase_service.update_long_term_memory_metadata(
+                        str(existing.get("id") or ""),
+                        user_id,
+                        metadata,
+                    )
             logger.debug("Skipping duplicate long-term memory")
             return
 
@@ -155,6 +166,7 @@ class LongTermMemoryService:
                 "normalized_content": normalized_content,
                 "user_message": self._redact_sensitive_text(user_message)[:4000],
                 "assistant_response": self._redact_sensitive_text(assistant_response)[:4000],
+                "conversation_ids": [conversation_id] if conversation_id else [],
             },
         )
 
@@ -200,7 +212,14 @@ class LongTermMemoryService:
                 logger.warning(f"Long-term memory fetch failed: {e}")
             return []
 
-    async def maybe_save(self, user_id: str, user_message: str, assistant_response: str, source: str = "chat") -> None:
+    async def maybe_save(
+        self,
+        user_id: str,
+        user_message: str,
+        assistant_response: str,
+        source: str = "chat",
+        conversation_id: str | None = None,
+    ) -> None:
         if not settings.LONG_TERM_MEMORY_ENABLED:
             return
 
@@ -219,6 +238,7 @@ class LongTermMemoryService:
                     source=source,
                     user_message=user_message,
                     assistant_response=assistant_response,
+                    conversation_id=conversation_id,
                 )
                 saved_heuristic.append(str(item["content"]))
             except Exception as e:
@@ -275,6 +295,7 @@ Assistant response:
                 source=source,
                 user_message=user_message,
                 assistant_response=assistant_response,
+                conversation_id=conversation_id,
             )
         except Exception as e:
             if is_connectivity_error(e):

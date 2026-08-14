@@ -2,8 +2,8 @@
 Chat routes.
 """
 
-from fastapi import APIRouter, Depends, HTTPException, status, Header
-from app.models import ChatMessageRequest, ChatMessageResponse, ErrorResponse
+from fastapi import APIRouter, Depends, HTTPException, Header
+from app.models import ChatMessageRequest, ChatMessageResponse
 from app.services import (
     supabase_service,
     firebase_service,
@@ -60,6 +60,11 @@ async def send_message(
         Assistant response
     """
     try:
+        if request.attachments:
+            raise HTTPException(
+                status_code=400,
+                detail="Attachment requests must use /api/webhook/proxy so media limits and parsers are applied.",
+            )
         result = await chat_workflow_service.process(
             user_id=user_id,
             message=request.content,
@@ -95,7 +100,8 @@ async def delete_conversation_memory(
     try:
         await redis_memory_service.delete_conversation(user_id, conversation_id)
         deleted_messages = await supabase_service.delete_messages_for_conversation(user_id, conversation_id)
-        return {"status": "success", "deleted_messages": deleted_messages}
+        memory_lineage = await supabase_service.purge_long_term_memory_conversation(user_id, conversation_id)
+        return {"status": "success", "deleted_messages": deleted_messages, "memory_lineage": memory_lineage}
     except Exception as e:
         logger.error(f"Failed to delete chat memory {conversation_id} for {user_id}: {e}")
         if is_connectivity_error(e):
@@ -122,7 +128,12 @@ async def append_conversation_memory(
             assistant_message,
             conversation_id=conversation_id,
         )
-        await long_term_memory_service.maybe_save(user_id, user_message, assistant_message)
+        await long_term_memory_service.maybe_save(
+            user_id,
+            user_message,
+            assistant_message,
+            conversation_id=conversation_id,
+        )
         return {"status": "success"}
     except Exception as e:
         logger.error(f"Failed to append chat memory {conversation_id} for {user_id}: {e}")
@@ -150,6 +161,7 @@ async def get_chat_history(
         plan = await plan_service.get_plan(user_id)
         retention_days = int(plan.get("caps", {}).get("chat_history_days") or 7)
         since = datetime.now(timezone.utc) - timedelta(days=retention_days)
+        await supabase_service.delete_messages_before(user_id, since.isoformat())
         messages = await supabase_service.get_messages(
             user_id,
             limit=min(max(limit, 1), 100),
@@ -181,6 +193,11 @@ async def analyze_sentiment(
     """
     try:
         from app.agents import ChatAgent
+        await plan_service.check_and_consume(
+            user_id,
+            "chat_messages",
+            metadata={"source": "sentiment_analysis"},
+        )
         agent = ChatAgent(user_id)
         analysis = await agent.analyze_sentiment(request.content)
         return analysis

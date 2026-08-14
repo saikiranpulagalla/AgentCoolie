@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import logging
 import re
 from datetime import datetime, time, timedelta, timezone
@@ -11,7 +12,6 @@ from typing import Any, Optional
 
 from app.core.config import settings
 from app.services.ai_service import gemini_service
-from app.services.n8n_service import n8n_service
 from app.services.plan_service import plan_service
 from app.services.supabase_service import supabase_service
 
@@ -22,7 +22,7 @@ PRIORITIES = {"low", "medium", "high"}
 CALL_REMINDER_PATTERN = re.compile(
     r"\b("
     r"call me|phone call|notify (?:me )?by call|remind (?:me )?by call|"
-    r"important.*call|urgent.*call|call reminder"
+    r"important.*call|urgent.*call|call reminder|call (?:my )?phone"
     r")\b",
     re.IGNORECASE,
 )
@@ -278,11 +278,15 @@ def _normalize_priority(value: Any) -> str:
 
 
 def _wants_call_reminder(message: str, value: Any = None) -> bool:
-    if isinstance(value, bool):
-        return value
-    raw = str(value or "").strip().lower()
-    if raw in {"true", "yes", "1", "call", "phone"}:
-        return True
+    # LLM output may propose a call, but it cannot grant permission to place one.
+    # Authorization comes only from an explicit phrase in the original user text.
+    del value
+    if re.search(
+        r"\b(?:do\s+not|don't|dont|never|not\s+to)\s+(?:call|phone|notify)\b",
+        message,
+        flags=re.IGNORECASE,
+    ):
+        return False
     return bool(CALL_REMINDER_PATTERN.search(message))
 
 
@@ -294,6 +298,21 @@ def _is_generic_task_text(value: str) -> bool:
             flags=re.IGNORECASE,
         )
     )
+
+
+def gmail_task_payload_hash(payload: dict[str, Any], due_date: str | None) -> str:
+    canonical = json.dumps(
+        {
+            "to": str(payload.get("to") or payload.get("recipient") or "").strip().lower(),
+            "subject": str(payload.get("subject") or "Message from AgentCoolie").strip(),
+            "body": str(payload.get("body") or "").strip(),
+            "due_date": str(due_date or ""),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 class TaskIntentService:
@@ -321,21 +340,6 @@ class TaskIntentService:
         metadata = {"notify_by_call": True} if notify_by_call else {}
         title = item_text.strip()[:80] or "Task"
         description = item_text.strip() or title
-
-        if task_type == "gmail":
-            action, gmail_payload, _ = n8n_service.plan_gmail_action(item_text)
-            if action == "send" and gmail_payload.get("to") and gmail_payload.get("body"):
-                metadata.update(
-                    {
-                        "gmail_action": "send",
-                        "gmail_approved_at": datetime.now(timezone.utc).isoformat(),
-                        "gmail_to": gmail_payload["to"],
-                        "gmail_subject": gmail_payload.get("subject") or "Message from AgentCoolie",
-                        "gmail_body": gmail_payload["body"],
-                    }
-                )
-                title = f"Send email to {gmail_payload['to']}"
-                description = gmail_payload["body"]
 
         return {
             "user_id": user_id,
@@ -376,6 +380,8 @@ class TaskIntentService:
         task_count = len(prepared_tasks)
         call_count = sum(1 for task in prepared_tasks if task.get("_notify_by_call"))
         gmail_count = sum(1 for task in prepared_tasks if task.get("type") == "gmail")
+        if gmail_count:
+            raise PermissionError("Create scheduled Gmail actions one at a time so each exact email can be confirmed.")
 
         await plan_service.ensure_active_task_slot(user_id, amount=task_count)
         if gmail_count:
@@ -404,7 +410,13 @@ class TaskIntentService:
         ]
         return await supabase_service.create_tasks(rows)
 
-    async def maybe_create_task_from_message(self, user_id: str, message: str) -> Optional[dict[str, Any]]:
+    async def maybe_create_task_from_message(
+        self,
+        user_id: str,
+        message: str,
+        *,
+        gmail_approval: dict[str, Any] | None = None,
+    ) -> Optional[dict[str, Any]]:
         message = message.strip()
         if not message or not self._looks_like_task_request(message):
             return None
@@ -467,12 +479,20 @@ User message: {message}"""
             priority = "high"
         metadata = {"notify_by_call": True} if notify_by_call else {}
         if task_type == "gmail":
-            action, gmail_payload, _ = n8n_service.plan_gmail_action(cleaned_task_text)
+            if not gmail_approval:
+                raise PermissionError("Scheduled Gmail actions require confirmation of the exact email payload.")
+            gmail_payload = gmail_approval.get("payload") if isinstance(gmail_approval.get("payload"), dict) else {}
+            action = "send"
             if action == "send" and gmail_payload.get("to") and gmail_payload.get("body"):
+                expected_hash = gmail_task_payload_hash(gmail_payload, due_date)
+                if str(gmail_approval.get("payload_hash") or "") != expected_hash:
+                    raise PermissionError("The approved Gmail payload no longer matches this task.")
                 metadata.update(
                     {
                         "gmail_action": "send",
                         "gmail_approved_at": datetime.now(timezone.utc).isoformat(),
+                        "gmail_approval_hash": expected_hash,
+                        "gmail_approval_operation_id": str(gmail_approval.get("operation_id") or ""),
                         "gmail_to": gmail_payload["to"],
                         "gmail_subject": gmail_payload.get("subject") or "Message from AgentCoolie",
                         "gmail_body": gmail_payload["body"],
@@ -481,6 +501,8 @@ User message: {message}"""
                 description = gmail_payload["body"]
                 if _is_generic_task_text(title) or email_in_message:
                     title = f"Send email to {gmail_payload['to']}"
+            else:
+                raise PermissionError("The approved Gmail task is missing a recipient or body.")
 
         await plan_service.ensure_active_task_slot(user_id)
         if task_type == "gmail":

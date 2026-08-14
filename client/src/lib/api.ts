@@ -41,7 +41,7 @@ export async function apiFetch(inputPath: string, init?: RequestInit): Promise<R
   try {
     const auth = getFirebaseAuth();
     const token = await auth?.currentUser?.getIdToken();
-    if (token) {
+    if (token && !headers.has("Authorization")) {
       headers.set("Authorization", `Bearer ${token}`);
     }
   } catch (e) {
@@ -70,9 +70,9 @@ export async function verifyToken(token: string) {
 // ============ Chat ============
 
 export async function sendChatMessage(content: string, attachments?: any[], conversationId?: string) {
-  const response = await apiFetch("/api/chat/message", {
+  const response = await apiFetch("/api/webhook/proxy", {
     method: "POST",
-    body: JSON.stringify({ content, attachments, conversationId }),
+    body: JSON.stringify({ message: content, attachments, conversationId }),
   });
   if (!response.ok) throw new Error(`API error: ${response.statusText}`);
   return response.json();
@@ -151,8 +151,10 @@ export async function deleteTask(taskId: string) {
 // ============ WhatsApp ============
 
 export async function sendWhatsappMessage(to: string, message: string) {
+  const operationId = crypto.randomUUID();
   const response = await apiFetch("/api/whatsapp/send", {
     method: "POST",
+    headers: { "Idempotency-Key": operationId },
     body: JSON.stringify({ to, message }),
   });
   if (!response.ok) throw new Error(`API error: ${response.statusText}`);

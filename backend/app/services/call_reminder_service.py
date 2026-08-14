@@ -6,12 +6,11 @@ import asyncio
 import html
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import requests
 
-from app.core.config import settings
 from app.services.plan_service import plan_service
 from app.services.runtime_config_service import runtime_config_service
 from app.services.supabase_service import supabase_service
@@ -127,7 +126,7 @@ def build_tenglish_call_message(task: dict[str, Any]) -> str:
 class CallReminderService:
     async def get_twilio_config(self) -> dict[str, str | None]:
         return await runtime_config_service.get_secrets(
-            ["TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_FROM_NUMBER"]
+            ["TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_FROM_NUMBER", "TWILIO_VERIFY_SERVICE_SID"]
         )
 
     async def is_configured(self) -> bool:
@@ -146,17 +145,116 @@ class CallReminderService:
         data = credentials.get("data") if credentials else None
         if not isinstance(data, dict):
             return None
+        if data.get("verified") is not True:
+            return None
         return normalize_phone_number(str(data.get("phone_number") or ""))
 
-    async def save_user_phone(self, user_id: str, phone_number: str) -> dict[str, Any]:
+    async def request_phone_verification(self, user_id: str, phone_number: str) -> dict[str, Any]:
         normalized = normalize_phone_number(phone_number)
         if not normalized:
             raise ValueError("Phone number must be in E.164 format, e.g. +919000000000")
+
+        existing = await supabase_service.find_credential_by_phone(normalized, "call_reminder")
+        existing_data = existing.get("data") if isinstance(existing, dict) else {}
+        if existing and existing.get("user_id") != user_id and isinstance(existing_data, dict) and existing_data.get("verified"):
+            raise ValueError("This phone number is already linked to another AgentCoolie account")
+
+        config = await self.get_twilio_config()
+        account_sid = config.get("TWILIO_ACCOUNT_SID")
+        auth_token = config.get("TWILIO_AUTH_TOKEN")
+        verify_sid = config.get("TWILIO_VERIFY_SERVICE_SID")
+        if not account_sid or not auth_token or not verify_sid:
+            raise RuntimeError("Phone verification is not configured on the backend")
+
+        def _request() -> dict[str, Any]:
+            response = requests.post(
+                f"https://verify.twilio.com/v2/Services/{verify_sid}/Verifications",
+                data={"To": normalized, "Channel": "sms"},
+                auth=(account_sid, auth_token),
+                timeout=20,
+            )
+            if response.status_code >= 400:
+                try:
+                    payload = response.json()
+                except ValueError:
+                    payload = None
+                raise _friendly_twilio_error(response.status_code, payload, response.text[:300])
+            return response.json()
+
+        provider_result = await asyncio.to_thread(_request)
+        expires_at = datetime.now(timezone.utc) + timedelta(minutes=10)
         return await supabase_service.save_credentials(
             user_id,
             "call_reminder",
-            {"phone_number": normalized},
+            {
+                "phone_number": normalized,
+                "verified": False,
+                "verification_status": str(provider_result.get("status") or "pending"),
+                "verification_expires_at": expires_at.isoformat(),
+            },
         )
+
+    async def verify_user_phone(self, user_id: str, code: str) -> str:
+        if not re.fullmatch(r"\d{4,10}", str(code or "").strip()):
+            raise ValueError("Enter the numeric verification code sent by SMS")
+
+        credentials = await supabase_service.get_credentials(user_id, "call_reminder")
+        data = credentials.get("data") if isinstance(credentials, dict) else {}
+        phone_number = normalize_phone_number(str(data.get("phone_number") or "")) if isinstance(data, dict) else None
+        if not phone_number:
+            raise ValueError("Request a verification code first")
+
+        expires_at_raw = str(data.get("verification_expires_at") or "")
+        try:
+            expires_at = datetime.fromisoformat(expires_at_raw.replace("Z", "+00:00"))
+        except ValueError as e:
+            raise ValueError("Request a new verification code") from e
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        if expires_at.astimezone(timezone.utc) <= datetime.now(timezone.utc):
+            raise ValueError("The verification code expired. Request a new code")
+
+        config = await self.get_twilio_config()
+        account_sid = config.get("TWILIO_ACCOUNT_SID")
+        auth_token = config.get("TWILIO_AUTH_TOKEN")
+        verify_sid = config.get("TWILIO_VERIFY_SERVICE_SID")
+        if not account_sid or not auth_token or not verify_sid:
+            raise RuntimeError("Phone verification is not configured on the backend")
+
+        def _check() -> dict[str, Any]:
+            response = requests.post(
+                f"https://verify.twilio.com/v2/Services/{verify_sid}/VerificationCheck",
+                data={"To": phone_number, "Code": str(code).strip()},
+                auth=(account_sid, auth_token),
+                timeout=20,
+            )
+            if response.status_code >= 400:
+                raise ValueError("The verification code is invalid or expired")
+            return response.json()
+
+        provider_result = await asyncio.to_thread(_check)
+        if str(provider_result.get("status") or "").lower() != "approved":
+            raise ValueError("The verification code is invalid or expired")
+
+        existing = await supabase_service.find_credential_by_phone(phone_number, "call_reminder")
+        if existing and existing.get("user_id") != user_id:
+            raise ValueError("This phone number is already linked to another AgentCoolie account")
+        try:
+            await supabase_service.save_credentials(
+                user_id,
+                "call_reminder",
+                {
+                    "phone_number": phone_number,
+                    "verified": True,
+                    "verified_at": datetime.now(timezone.utc).isoformat(),
+                    "provider": "twilio_verify",
+                },
+            )
+        except Exception as e:
+            if "duplicate" in str(e).lower() or "unique" in str(e).lower():
+                raise ValueError("This phone number is already linked to another AgentCoolie account") from e
+            raise
+        return phone_number
 
     async def delete_user_phone(self, user_id: str) -> bool:
         return await supabase_service.delete_credentials(user_id, "call_reminder")

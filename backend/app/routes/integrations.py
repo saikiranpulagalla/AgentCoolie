@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import logging
 import secrets
+import asyncio
 from datetime import datetime, timedelta, timezone
 from typing import Any
+import requests
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 
@@ -52,8 +54,8 @@ async def get_integrations_status(user_id: str = Depends(get_current_user)) -> d
     try:
         gmail = await supabase_service.get_credentials(user_id, "gmail")
         whatsapp = await supabase_service.get_credentials(user_id, "whatsapp")
-        call_reminder = await supabase_service.get_credentials(user_id, "call_reminder")
-        return {"gmail": bool(gmail), "whatsapp": bool(whatsapp), "call_reminder": bool(call_reminder)}
+        call_reminder_phone = await call_reminder_service.get_user_phone(user_id)
+        return {"gmail": bool(gmail), "whatsapp": bool(whatsapp), "call_reminder": bool(call_reminder_phone)}
     except Exception as e:
         logger.error(f"Failed to fetch integration status for {user_id}: {e}")
         if is_connectivity_error(e):
@@ -65,6 +67,23 @@ async def get_integrations_status(user_id: str = Depends(get_current_user)) -> d
 async def disconnect_gmail(user_id: str = Depends(get_current_user)) -> dict[str, Any]:
     """Remove the authenticated user's stored Gmail OAuth credentials."""
     try:
+        credentials = await supabase_service.get_credentials(user_id, "gmail")
+        data = credentials.get("data") if isinstance(credentials, dict) else {}
+        refresh_token = str(
+            (data.get("refresh_token") or data.get("gmail_refresh_token") or "")
+            if isinstance(data, dict) else ""
+        )
+        if refresh_token:
+            def _revoke() -> None:
+                response = requests.post(
+                    "https://oauth2.googleapis.com/revoke",
+                    data={"token": refresh_token},
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    timeout=15,
+                )
+                if response.status_code not in {200, 400}:
+                    raise RuntimeError("Google token revocation failed")
+            await asyncio.to_thread(_revoke)
         deleted = await supabase_service.delete_credentials(user_id, "gmail")
         return {"status": "success", "connected": False, "deleted": bool(deleted)}
     except Exception as e:
@@ -77,11 +96,20 @@ async def disconnect_gmail(user_id: str = Depends(get_current_user)) -> dict[str
 @router.get("/integrations/call-reminder")
 async def get_call_reminder_status(user_id: str = Depends(get_current_user)) -> dict[str, Any]:
     try:
+        credentials = await supabase_service.get_credentials(user_id, "call_reminder")
+        credential_data = credentials.get("data") if isinstance(credentials, dict) else {}
         phone_number = await call_reminder_service.get_user_phone(user_id)
         return {
             "configured": await call_reminder_service.is_configured(),
             "connected": bool(phone_number),
-            "phone_number": phone_number,
+            "verification_required": bool(
+                isinstance(credential_data, dict)
+                and credential_data.get("phone_number")
+                and not phone_number
+            ),
+            "phone_number": phone_number or (
+                credential_data.get("phone_number") if isinstance(credential_data, dict) else None
+            ),
         }
     except Exception as e:
         logger.error(f"Failed to fetch call reminder status for {user_id}: {e}")
@@ -101,13 +129,14 @@ async def save_call_reminder_phone(
             await call_reminder_service.delete_user_phone(user_id)
             return {"status": "success", "connected": False}
 
-        await call_reminder_service.save_user_phone(user_id, str(phone_number))
-        saved_phone = await call_reminder_service.get_user_phone(user_id)
+        await call_reminder_service.request_phone_verification(user_id, str(phone_number))
         return {
             "status": "success",
             "configured": await call_reminder_service.is_configured(),
-            "connected": bool(saved_phone),
-            "phone_number": saved_phone,
+            "connected": False,
+            "verification_required": True,
+            "phone_number": normalize_phone_number(str(phone_number)),
+            "message": "Verification code sent by SMS.",
         }
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -116,6 +145,29 @@ async def save_call_reminder_phone(
         if is_connectivity_error(e):
             raise HTTPException(status_code=503, detail="Could not reach Supabase.")
         raise HTTPException(status_code=500, detail="Failed to save call reminder phone")
+
+
+@router.post("/integrations/call-reminder/verify")
+async def verify_call_reminder_phone(
+    request: dict[str, Any],
+    user_id: str = Depends(get_current_user),
+) -> dict[str, Any]:
+    try:
+        phone_number = await call_reminder_service.verify_user_phone(user_id, str(request.get("code") or ""))
+        return {
+            "status": "success",
+            "configured": await call_reminder_service.is_configured(),
+            "connected": True,
+            "verification_required": False,
+            "phone_number": phone_number,
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Failed to verify call reminder phone for {user_id}: {e}")
+        if is_connectivity_error(e):
+            raise HTTPException(status_code=503, detail="Could not reach Supabase.")
+        raise HTTPException(status_code=500, detail="Failed to verify call reminder phone")
 
 
 @router.get("/integrations/whatsapp")
